@@ -44,6 +44,7 @@ using wintergreen::SyncState;
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
@@ -184,7 +185,8 @@ struct WifiGuard {
 //
 // The response has two known keys, each holding an array of strings. A JSON
 // library for that is a dependency to avoid; this is ~30 lines and only ever
-// sees output from our own server.
+// sees output from our own server. The request's strings are written by
+// append_escaped_ below. tools/tests/json_scan_test.cpp extracts this section.
 
 // Find `"key"` at the top level and return the offset just past its colon.
 inline size_t find_key_(const std::string& s, const char* key) {
@@ -218,6 +220,29 @@ inline std::vector<std::string> parse_string_array_(const std::string& s, size_t
     out.push_back(std::move(item));
   }
   return out;
+}
+
+// One JSON string literal for the request. Control characters (< 0x20) are
+// escaped too: one raw tab or newline in a finished book's title (EPUB metadata)
+// made the whole POST invalid JSON, so every sync failed for as long as that
+// book was in done[]. Bytes >= 0x80 (UTF-8) pass through as they are.
+inline void append_escaped_(std::string& out, std::string_view s) {
+  static const char kHex[] = "0123456789abcdef";
+  out.push_back('"');
+  for (const char ch : s) {
+    const auto c = static_cast<unsigned char>(ch);
+    if (c == '"' || c == '\\') {
+      out.push_back('\\');
+      out.push_back(ch);
+    } else if (c < 0x20) {
+      out += "\\u00";
+      out.push_back(kHex[c >> 4]);
+      out.push_back(kHex[c & 0x0F]);
+    } else {
+      out.push_back(ch);
+    }
+  }
+  out.push_back('"');
 }
 
 // ── HTTP ───────────────────────────────────────────────────────────────────
@@ -453,18 +478,6 @@ inline std::string url_escape_(const std::string& s) {
   return out;
 }
 
-// ── JSON emission ──────────────────────────────────────────────────────────
-
-inline void append_escaped_(std::string& out, const std::string& s) {
-  out.push_back('"');
-  for (const char c : s) {
-    if (c == '"' || c == '\\')
-      out.push_back('\\');
-    out.push_back(c);
-  }
-  out.push_back('"');
-}
-
 // ── The sync itself ────────────────────────────────────────────────────────
 
 inline bool run_sync_() {
@@ -502,9 +515,9 @@ inline bool run_sync_() {
       done_json += "{\"dir\":";
       append_escaped_(done_json, dir);
       done_json += ",\"title\":";
-      append_escaped_(done_json, std::string(e.title.view(index.pool())));
+      append_escaped_(done_json, e.title.view(index.pool()));
       done_json += ",\"author\":";
-      append_escaped_(done_json, std::string(e.author.view(index.pool())));
+      append_escaped_(done_json, e.author.view(index.pool()));
       done_json.push_back('}');
     }
   }
