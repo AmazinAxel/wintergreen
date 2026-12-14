@@ -2,6 +2,9 @@
 
 #include <cstdint>
 #include <cstring>
+#include <string>
+#include <unordered_map>
+#include <vector>
 
 #include "Liang/hyph-en.trie.h"
 #include "Liang/liang_hyphenation_patterns.h"
@@ -257,7 +260,30 @@ size_t find_hyphen_break(const IFont& font, const char* word_ptr, size_t len, Fo
   // compound, a URL without breaks) produced more, and the loops below read
   // and wrote past both arrays.
   size_t positions[kMaxWordLen];
-  int n = hyphenate_word(buf, hyph_len, lang, positions, static_cast<int>(kMaxWordLen));
+  int n;
+  {
+    // Liang depends on the word alone, and a bake hyphenates the same words
+    // over and over (four layouts, every re-wrap). Memoised per thread, as
+    // [count][positions...] in one byte pool (a position is < kMaxWordLen):
+    // the paginator runs one layout per thread. Only English has patterns (key
+    // by language too if another is added).
+    thread_local std::unordered_map<std::string, uint32_t> memo;
+    thread_local std::vector<uint8_t> pool;
+    auto [it, fresh] = memo.try_emplace(std::string(buf, hyph_len), static_cast<uint32_t>(pool.size()));
+    if (fresh) {
+      n = hyphenate_word(buf, hyph_len, lang, positions, static_cast<int>(kMaxWordLen));
+      if (n < 0)
+        n = 0;
+      pool.push_back(static_cast<uint8_t>(n));
+      for (int i = 0; i < n; ++i)
+        pool.push_back(static_cast<uint8_t>(positions[i]));
+    } else {
+      const uint8_t* m = pool.data() + it->second;
+      n = m[0];
+      for (int i = 0; i < n; ++i)
+        positions[i] = m[1 + i];
+    }
+  }
   if (n <= 0)
     return 0;
   const uint16_t hyphen_w = font.char_width('-', style, size_pct);
