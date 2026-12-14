@@ -115,9 +115,13 @@ class Application {
   uint8_t rotate_reader() const {
     return rotate_reader_;
   }
+  // Not saved here: this runs on the quick menu's press path, where a settings
+  // write would share SPI2 with the waveform the press just started. The pop
+  // back to the reader sets persist_pending_ and flush_persist() saves it once
+  // the panel is idle; sleeping from the menu saves it in do_sleep_(). Font size
+  // has always worked this way.
   void set_rotate_reader(uint8_t v) {
     rotate_reader_ = v == 1 ? 1 : 0;
-    save_settings_();
   }
 
   // Called when a book is opened: bumps the open-order counter in the in-memory
