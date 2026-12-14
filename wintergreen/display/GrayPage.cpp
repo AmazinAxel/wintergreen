@@ -18,6 +18,14 @@ constexpr int kPhysH = DisplayFrame::kPhysicalHeight;
 constexpr int kOffX = DisplayFrame::kPanelOffsetX;
 constexpr size_t kStripBytes = static_cast<size_t>(GrayPage::kStripRows) * kStride;
 static_assert(GrayPage::kStrips * GrayPage::kStripRows == kPhysH, "strips tile the panel");
+// Word access to the strip buffers and the planes (scalar 32-bit: the C3 has no
+// SIMD, and byte loops cost one load per pixel byte). Every buffer is malloc'd
+// (4-byte aligned on the device's heap and the host's) and strips start at
+// multiples of kStripBytes, a multiple of 4. may_alias: they are uint8_t
+// arrays everywhere else.
+typedef uint32_t __attribute__((may_alias)) W32;
+static_assert(kStripBytes % 4 == 0, "strips are whole words");
+constexpr size_t kStripWords = kStripBytes / 4;
 
 // OR source bits [lo, hi) of an MSB-first packed run into `row` at bit bit0 + i.
 // `inv`: the source stores ink as 0 (1-bit images). Callers clip [lo, hi) so
@@ -353,26 +361,40 @@ void GrayPage::show(IDisplay& d, uint8_t* hi, uint8_t* lo) {
     uint8_t* bw = send_[pair][0];
     uint8_t* red = send_[pair][1];
     d.await_strip_slot();  // this pair's previous window has gone out
-    uint8_t any = 0;
-    for (size_t i = 0; i < kStripBytes; ++i) {
-      uint8_t d0 = 0xFF;
-      if (from_planes)
-        d0 = static_cast<uint8_t>((hi[at + i] ^ new_hi_[i]) | (lo[at + i] ^ new_lo_[i]));
-      else if (old == Glass::Frame)  // 1-bit frame, set = white: black is both planes
-        d0 = static_cast<uint8_t>((~hi[at + i] ^ new_hi_[i]) | (~hi[at + i] ^ new_lo_[i]));
-      red[i] = d0;
+    W32* r32 = reinterpret_cast<W32*>(red);
+    W32* b32 = reinterpret_cast<W32*>(bw);
+    const W32* nh32 = reinterpret_cast<const W32*>(new_hi_);
+    const W32* nl32 = reinterpret_cast<const W32*>(new_lo_);
+    W32* h32 = reinterpret_cast<W32*>(hi + at);
+    W32* l32 = lo ? reinterpret_cast<W32*>(lo + at) : nullptr;
+    // RED = changed & hi, BW = changed & (white | black): black re-driven
+    // across a strip that changed (with no change the slots are not sent, or
+    // cleared below). From the planes, the new levels go back in the same pass.
+    uint32_t any = 0;
+    auto slots = [&](size_t i, uint32_t d0) {
+      const uint32_t nh = nh32[i], nl = nl32[i];
+      const uint32_t changed = d0 | nl;
+      r32[i] = changed & nh;
+      b32[i] = changed & (~nh | nl);
       any |= d0;
-    }
-    if (any) {
-      // RED = changed & hi, BW = changed & (white | black); black re-driven
-      // across a strip that changed.
-      for (size_t i = 0; i < kStripBytes; ++i) {
-        const uint8_t nh = new_hi_[i], nl = new_lo_[i];
-        const auto changed = static_cast<uint8_t>(red[i] | nl);
-        red[i] = static_cast<uint8_t>(changed & nh);
-        bw[i] = static_cast<uint8_t>(changed & (~nh | nl));
+    };
+    if (from_planes) {
+      for (size_t i = 0; i < kStripWords; ++i) {
+        const uint32_t nh = nh32[i], nl = nl32[i];
+        slots(i, (h32[i] ^ nh) | (l32[i] ^ nl));
+        h32[i] = nh;
+        l32[i] = nl;
       }
-    } else if (dirty_[k]) {
+    } else if (old == Glass::Frame) {  // 1-bit frame, set = white: black is both planes
+      for (size_t i = 0; i < kStripWords; ++i) {
+        const uint32_t f = ~h32[i];
+        slots(i, (f ^ nh32[i]) | (f ^ nl32[i]));
+      }
+    } else {
+      for (size_t i = 0; i < kStripWords; ++i)
+        slots(i, 0xFFFFFFFFu);
+    }
+    if (!any && dirty_[k]) {
       std::memset(red, 0, kStripBytes);  // back to HOLD
       std::memset(bw, 0, kStripBytes);
     }
@@ -382,10 +404,11 @@ void GrayPage::show(IDisplay& d, uint8_t* hi, uint8_t* lo) {
       fired = fired || any;
       dirty_[k] = any != 0;
     }
-    // The glass's new levels, kept as the planes.
-    std::memcpy(hi + at, new_hi_, kStripBytes);
-    if (lo)
-      std::memcpy(lo + at, new_lo_, kStripBytes);
+    if (!from_planes) {  // the glass's new levels, kept as the planes
+      std::memcpy(hi + at, new_hi_, kStripBytes);
+      if (lo)
+        std::memcpy(lo + at, new_lo_, kStripBytes);
+    }
   }
   if (fired)
     d.gray_fire();
