@@ -414,10 +414,13 @@ bool paginate_wgb(const char* path, const std::vector<std::vector<uint32_t>>& un
         ++unit;
         para = 0;
       }
-      uint32_t idx = 0;
-      for (uint32_t i = 0; i < where.size() && before_or_at(where[i], unit, para); ++i)
-        idx = i;
-      chapter_pages[l].push_back(idx);
+      // The last page starting at or before the chapter (page 0 if none):
+      // `where` is in reading order, so a binary search finds it.
+      const size_t after = static_cast<size_t>(
+          std::partition_point(where.begin(), where.end(),
+                               [&](const UnitPos& w) { return before_or_at(w, unit, para); }) -
+          where.begin());
+      chapter_pages[l].push_back(after > 0 ? static_cast<uint32_t>(after - 1) : 0);
     }
     return true;
   };
