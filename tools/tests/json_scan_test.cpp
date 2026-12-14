@@ -6,7 +6,7 @@
 // It cannot include wifi_sync.h (that pulls in ESP-IDF), so the two functions
 // are extracted by line range. Re-extract if they move:
 //
-//   sed -n '187,219p' platforms/esp32/wifi_sync.h > frag.inc
+//   sed -n '190,221p' platforms/esp32/wifi_sync.h > frag.inc
 //
 // Run:
 //   nix-shell -p gcc --run \
