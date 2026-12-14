@@ -785,14 +785,26 @@ class BodyParser {
       {
         size_t span_start = i;
         ++i;
+        // A plain byte: not '&', whitespace, or the start of NBSP / BOM.
+        auto plain = [&](size_t k) {
+          unsigned char nc = static_cast<unsigned char>(t[k]);
+          return !(nc == '&' || ascii_space(nc) ||
+                   (nc == 0xC2 && k + 1 < tlen && static_cast<unsigned char>(t[k + 1]) == 0xA0) ||
+                   (nc == 0xEF && k + 2 < tlen && static_cast<unsigned char>(t[k + 1]) == 0xBB &&
+                    static_cast<unsigned char>(t[k + 2]) == 0xBF));
+        };
+        // Without a transform the span also takes each lone ' ' between plain
+        // bytes: collapsing leaves it exactly as it is, one append per span
+        // rather than per word.
+        const bool spans_spaces = text_transform_ == TextTransform::None;
         while (i < tlen) {
-          unsigned char nc = static_cast<unsigned char>(t[i]);
-          if (nc == '&' || ascii_space(nc) ||
-              (nc == 0xC2 && i + 1 < tlen && static_cast<unsigned char>(t[i + 1]) == 0xA0) ||
-              (nc == 0xEF && i + 2 < tlen && static_cast<unsigned char>(t[i + 1]) == 0xBB &&
-               static_cast<unsigned char>(t[i + 2]) == 0xBF))
+          if (plain(i)) {
+            ++i;
+          } else if (spans_spaces && t[i] == ' ' && i + 1 < tlen && plain(i + 1)) {
+            i += 2;
+          } else {
             break;
-          ++i;
+          }
         }
         if (text_transform_ == TextTransform::None) {
           current_run_.append(t + span_start, i - span_start);
