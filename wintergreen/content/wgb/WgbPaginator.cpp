@@ -296,17 +296,19 @@ bool paginate_wgb(const char* path, const std::vector<std::vector<uint32_t>>& un
         err = "spine file too large to paginate";
         return false;
       }
+      // One source for the whole spine file: its paragraphs are read once and
+      // the engine's laid-out paragraph cache carries from page to page (a
+      // fresh source per page re-read and re-laid out the paragraph each page
+      // starts in). Positions are then unit-relative, as the page records are.
       PagePosition pos{0, 0, 0};
+      WgbPageSource src(paras, offs[0], static_cast<uint16_t>(offs.size()), true);
+      engine.set_source(src);
       for (;;) {
         if (pos.text_offset > 0xFFFF) {
           err = "paragraph text offset does not fit a page record";
           return false;
         }
-        WgbPageSource src(paras, offs[pos.paragraph], static_cast<uint16_t>(offs.size() - pos.paragraph),
-                          pos.paragraph == 0);
-        engine.set_source(src);
-        const PagePosition local{0, pos.offset, pos.text_offset};
-        engine.set_position(local);
+        engine.set_position(pos);
         const PageContent pc = engine.layout();
         if (pc.items.empty() && pc.at_chapter_end)
           break;
@@ -318,12 +320,12 @@ bool paginate_wgb(const char* path, const std::vector<std::vector<uint32_t>>& un
         where.push_back({static_cast<uint16_t>(u), pos});
         if (pc.at_chapter_end)
           break;
-        const PagePosition next = engine.next_page_start(local, pc.end);
-        if (next <= local) {
+        const PagePosition next = engine.next_page_start(pos, pc.end);
+        if (next <= pos) {
           err = "page would stall";
           return false;
         }
-        pos = PagePosition{static_cast<uint16_t>(pos.paragraph + next.paragraph), next.offset, next.text_offset};
+        pos = next;
         if (pos.paragraph >= offs.size())
           break;
       }
