@@ -60,8 +60,13 @@ const CssStylesheet* CssCache::get_or_load(IZipFile& file, const ZipReader& zip,
   if (!ze)
     return nullptr;
 
+  // A chapter's ZipEntryInput may be mid-stream on this file (sheets load as
+  // the head is parsed): put the position back so its next read continues.
   std::vector<uint8_t> css_data;
-  if (zip.extract(file, *ze, css_data, work_buf, work_buf_size) != ZipError::Ok)
+  const int64_t resume_pos = file.tell();
+  const ZipError xerr = zip.extract(file, *ze, css_data, work_buf, work_buf_size);
+  file.seek(resume_pos, SEEK_SET);
+  if (xerr != ZipError::Ok)
     return nullptr;
 
   bool over_budget = total_bytes_ + css_data.size() > kMaxCacheBytes;
@@ -111,7 +116,7 @@ struct CssContext {
   CssConfig config;
   const std::string* base_dir;
   uint32_t chapter_start_gen;  // gen snapshot before this chapter's CSS loads — protects those entries
-  uint8_t* work_buf;           // caller's decompression buffer (from framebuffer); nullptr during streaming
+  uint8_t* work_buf;           // decompression buffer for sheets that miss the cache
   size_t work_buf_size;
 };
 
@@ -1916,58 +1921,13 @@ EpubError Epub::parse_chapter_streaming(IZipFile& file, size_t index, ParagraphS
   uint8_t* work_ptr = work_buf;
   uint8_t* xml_ptr = xml_buf;
 
-  // --- Pass 1: pre-scan the XHTML head to collect <link rel="stylesheet"> hrefs.
-  // The ZipEntryInput is opened and closed here so that work_ptr is free for
-  // CSS extraction afterwards — the same framebuffer work_buf serves both roles,
-  // just not simultaneously.
-  static constexpr size_t kMaxCssLinks = CssCache::kMaxEntries;
-  static constexpr size_t kMaxPathLen = 128;
-  char css_link_paths[kMaxCssLinks][kMaxPathLen];
-  size_t css_link_lens[kMaxCssLinks] = {};
-  size_t css_link_count = 0;
-
-  {
-    ZipEntryInput zip_scan;
-    if (zip_scan.open(file, entry, work_ptr, kWorkBufSize) == ZipError::Ok) {
-      XmlReader scan_reader;
-      if (scan_reader.open(zip_scan, xml_ptr, kXmlBufSize) == XmlError::Ok) {
-        XmlEvent ev;
-        for (;;) {
-          XmlError xerr = scan_reader.next_event(ev);
-          if (xerr != XmlError::Ok && xerr != XmlError::BufferTooSmall)
-            break;
-          if (ev.type == XmlEventType::EndOfFile)
-            break;
-          if (ev.type == XmlEventType::StartElement) {
-            if (sv_eq(ev.name, "body"))
-              break;
-            if (sv_eq(ev.name, "link") && css_link_count < kMaxCssLinks) {
-              auto rel = ev.attrs.get("rel");
-              auto href = ev.attrs.get("href");
-              if (sv_eq(rel, "stylesheet") && href.length > 0) {
-                std::string path = Epub::resolve_path(base_dir, sv_to_string(href));
-                size_t len = std::min(path.size(), kMaxPathLen - 1);
-                std::memcpy(css_link_paths[css_link_count], path.c_str(), len);
-                css_link_lens[css_link_count] = len;
-                ++css_link_count;
-              }
-            }
-          }
-        }
-      }
-    }
-  }  // zip_scan destroyed → work_ptr is now free
-
-  // Load CSS files using work_buf (free between the two streaming passes).
+  // One pass: <link rel="stylesheet"> sheets load into the cache as the head
+  // is parsed, extracted through css_work_ (host-only code: no framebuffer to
+  // share with the chapter's own stream), so the chapter inflates once.
   uint32_t protect_gen = css_cache_.current_gen();
-  for (size_t i = 0; i < css_link_count; ++i) {
-    std::string path(css_link_paths[i], css_link_lens[i]);
-    css_cache_.get_or_load(file, zip_, path, css_config_, protect_gen, work_ptr, kWorkBufSize);
-  }
+  if (css_work_.size() < kWorkBufSize)
+    css_work_.resize(kWorkBufSize);
 
-  // --- Pass 2: full XHTML streaming parse with CSS already cached.
-  // ZipEntryInput uses work_ptr again; get_or_load calls during the head scan
-  // will be cache hits and never call zip.extract, so no conflict.
   ZipEntryInput zip_input;
   if (zip_input.open(file, entry, work_ptr, kWorkBufSize) != ZipError::Ok)
     return EpubError::ZipError;
@@ -1982,8 +1942,7 @@ EpubError Epub::parse_chapter_streaming(IZipFile& file, size_t index, ParagraphS
     parser.set_id_callback(id_sink, id_sink_ctx);
   parser.reserve_runs(512);
 
-  // work_buf=nullptr: CSS is already cached; any remaining cache miss skips silently.
-  CssContext ctx{&file, &zip_, &css_cache_, css_config_, &base_dir, protect_gen, nullptr, 0};
+  CssContext ctx{&file, &zip_, &css_cache_, css_config_, &base_dir, protect_gen, css_work_.data(), kWorkBufSize};
 
   EpubError err = parse_xhtml_events(reader, nullptr, nullptr, &ctx, base_dir, zip_, parser);
   if (err != EpubError::Ok)

@@ -146,6 +146,7 @@ class Epub {
   TableOfContents toc_;
   CssConfig css_config_;
   mutable CssCache css_cache_;
+  mutable std::vector<uint8_t> css_work_;  // extracts stylesheets while a chapter streams
   int cover_idx_ = -1;
 
   // Internal parsing steps
