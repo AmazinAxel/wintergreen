@@ -566,8 +566,14 @@ inline bool run_sync_(const std::string& req, std::vector<std::string>& del, boo
 
     const std::string wgb = book_dir + "/book.wgb";
     const std::string url_dir = url_escape_(dir);
-    if (!http_get_file_("/booksync/" + url_dir + "/book.wgb", wgb))
-      continue;  // leave the rest of the sync running; retried next time
+    if (!http_get_file_("/booksync/" + url_dir + "/book.wgb", wgb)) {
+      // Leave the rest of the sync running; retried next time. The folder made
+      // above goes again if nothing is in it (rmdir refuses a non-empty one,
+      // so a book already there is untouched).
+      panel_idle_();
+      ::rmdir(book_dir.c_str());
+      continue;
+    }
 
     // Covers are optional — an EPUB without one produces no cover files at all,
     // and a missing one draws a placeholder. cover.bin is no longer made; the
