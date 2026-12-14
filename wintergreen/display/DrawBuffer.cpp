@@ -36,11 +36,14 @@ inline void put_row_(uint8_t* row, const uint8_t* s, int lo, int hi, int n, int 
     const int sh = bit0 & 7;
     uint8_t* d = row + (bit0 >> 3);
     const int last = (n - 1) >> 3;
+    // Each destination byte takes the previous source byte's carry and this
+    // byte's head in one write; only the last source byte is masked. The byte
+    // after the run is touched only when bits land in it: past the row's last
+    // byte it is the next row, or past the end of the buffer.
+    const auto mlast = static_cast<uint8_t>(0xFFu << ((8 - (n & 7)) & 7));
+    const auto spill = static_cast<uint8_t>(mlast << (8 - sh));
     if constexpr (Op != BlitOp::Copy) {
-      // Ink only sets (or clears) bits, so each destination byte takes the
-      // previous source byte's carry and this byte's head in one write. The
-      // byte after the run is touched only when bits land in it, as below.
-      const auto mlast = static_cast<uint8_t>(0xFFu << ((8 - (n & 7)) & 7));
+      // Ink only sets (or clears) bits: no masks but the last byte's.
       auto put = [](uint8_t& t, unsigned v) {
         if constexpr (Op == BlitOp::InkWhite)
           t |= static_cast<uint8_t>(v);
@@ -55,18 +58,28 @@ inline void put_row_(uint8_t* row, const uint8_t* s, int lo, int hi, int n, int 
       }
       const unsigned ink = static_cast<uint8_t>(~s[last] & mlast);
       put(d[last], (prev << (8 - sh)) | (ink >> sh));
-      if (sh && static_cast<uint8_t>(mlast << (8 - sh)))
+      if (sh && spill)
         put(d[last + 1], ink << (8 - sh));
-      return;
-    }
-    for (int j = 0; j <= last; ++j, ++d) {
-      const auto mask = static_cast<uint8_t>(j == last ? 0xFFu << ((8 - (n & 7)) & 7) : 0xFFu);
-      apply_<Op>(d[0], static_cast<uint8_t>(s[j] >> sh), static_cast<uint8_t>(mask >> sh));
-      // Only touch the next byte when bits land there: past the row's last
-      // byte it is the next row, or past the end of the buffer.
-      const auto m_lo = static_cast<uint8_t>(mask << (8 - sh));
-      if (sh && m_lo)
-        apply_<Op>(d[1], static_cast<uint8_t>(s[j] << (8 - sh)), m_lo);
+    } else {
+      // Copy: whole middle bytes are stored outright; the first, last and
+      // spill bytes keep the bits the run does not cover.
+      auto put = [](uint8_t& t, unsigned v, unsigned m) { t = static_cast<uint8_t>((t & ~m) | (v & m)); };
+      unsigned prev = 0;
+      unsigned head = 0;  // bits of d[last] that come from prev
+      if (last > 0) {
+        prev = s[0];
+        put(d[0], prev >> sh, 0xFFu >> sh);
+        for (int j = 1; j < last; ++j) {
+          const unsigned v = s[j];
+          d[j] = static_cast<uint8_t>((prev << (8 - sh)) | (v >> sh));
+          prev = v;
+        }
+        head = static_cast<uint8_t>(0xFFu << (8 - sh));
+      }
+      const unsigned tail = s[last] & mlast;
+      put(d[last], (prev << (8 - sh)) | (tail >> sh), head | (mlast >> sh));
+      if (sh && spill)
+        put(d[last + 1], tail << (8 - sh), spill);
     }
     return;
   }
