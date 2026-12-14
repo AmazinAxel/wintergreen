@@ -91,6 +91,19 @@ class BitmapFont : public IFont {
     load_style_(data, size, hdr->bold_offset, styles_[1]);
     load_style_(data, size, hdr->italic_offset, styles_[2]);
     load_style_(data, size, hdr->bold_italic_offset, styles_[3]);
+#ifndef ESP_PLATFORM
+    // Host only (the bake measures and resolves every character of a book
+    // several times): ASCII resolved once, exactly as glyph_index_in_ would.
+    for (auto& sd : styles_) {
+      if (!sd.ranges)
+        continue;
+      for (char32_t cp = 0; cp < 128; ++cp) {
+        const int idx = find_glyph_index_in(sd, cp);
+        sd.ascii[cp] = idx >= 0 ? idx : sd.fallback_glyph_idx;
+      }
+      sd.ascii_ready = true;
+    }
+#endif
 
     // Column bitmaps: one index for all styles, in header order.
     if (hdr->col_bitmap_offset && hdr->col_index_offset && hdr->col_bitmap_offset < size) {
@@ -235,6 +248,10 @@ class BitmapFont : public IFont {
     uint16_t num_ranges = 0;
     uint16_t num_glyphs = 0;
     int fallback_glyph_idx = -1;
+#ifndef ESP_PLATFORM
+    bool ascii_ready = false;
+    int ascii[128];
+#endif
   };
 
   const uint8_t* data_ = nullptr;
@@ -246,6 +263,10 @@ class BitmapFont : public IFont {
   StyleData styles_[4] = {};  // indexed by FontStyle enum value
 
   static int glyph_index_in_(const StyleData& sd, char32_t cp) {
+#ifndef ESP_PLATFORM
+    if (cp < 128 && sd.ascii_ready)
+      return sd.ascii[cp];
+#endif
     const int idx = find_glyph_index_in(sd, cp);
     return idx >= 0 ? idx : sd.fallback_glyph_idx;
   }
