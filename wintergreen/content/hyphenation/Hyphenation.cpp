@@ -196,6 +196,99 @@ int hyphenate_word(const char* word, size_t /*len*/, HyphenationLang lang, size_
   return trie_hyphenate(word, std::strlen(word), 2, 2, out_positions, max_positions, *trie);
 }
 
+namespace {
+
+// Word -> its Liang break positions. Most words fit a slot of their own (one
+// cache line: hash, word and positions together), so a lookup is one memory
+// access; std::unordered_map took three dependent ones (bucket, node before,
+// node), and its lookups showed as ~3% of a bake by a sampling profile. Longer
+// words, or words with many breaks, go to a plain map.
+class HyphenMemo {
+ public:
+  HyphenMemo() : slots_(1u << 12) {}
+
+  // [count, positions...], or nullptr when the word was never added.
+  const uint8_t* find(const char* w, size_t len) const {
+    if (len > kKey) {
+      auto it = long_.find(std::string(w, len));
+      return it == long_.end() ? nullptr : reinterpret_cast<const uint8_t*>(it->second.data());
+    }
+    const uint64_t h = hash_(w, len);
+    const size_t mask = slots_.size() - 1;
+    for (size_t i = h & mask;; i = (i + 1) & mask) {
+      const Slot& s = slots_[i];
+      if (s.hash == 0)
+        return nullptr;
+      if (s.hash == h && s.len == len && std::memcmp(s.key, w, len) == 0)
+        return s.positions;
+    }
+  }
+
+  void add(const char* w, size_t len, const size_t* positions, int n) {
+    if (len > kKey || n + 1 > static_cast<int>(sizeof(Slot::positions))) {
+      std::string v(static_cast<size_t>(n) + 1, '\0');
+      v[0] = static_cast<char>(n);
+      for (int i = 0; i < n; ++i)
+        v[1 + i] = static_cast<char>(positions[i]);
+      long_[std::string(w, len)] = std::move(v);
+      return;
+    }
+    if (2 * (used_ + 1) > slots_.size())
+      grow_();
+    ++used_;
+    const uint64_t h = hash_(w, len);
+    const size_t mask = slots_.size() - 1;
+    size_t i = h & mask;
+    while (slots_[i].hash != 0)
+      i = (i + 1) & mask;
+    Slot& s = slots_[i];
+    s.hash = h;
+    s.len = static_cast<uint8_t>(len);
+    std::memcpy(s.key, w, len);
+    s.positions[0] = static_cast<uint8_t>(n);
+    for (int k = 0; k < n; ++k)
+      s.positions[1 + k] = static_cast<uint8_t>(positions[k]);
+  }
+
+ private:
+  static constexpr size_t kKey = 30;
+  struct Slot {
+    uint64_t hash = 0;  // 0: empty
+    uint8_t len = 0;
+    char key[kKey];
+    uint8_t positions[25];  // count, then positions (each < kMaxWordLen)
+  };
+  static_assert(sizeof(Slot) == 64, "one cache line a slot");
+
+  static uint64_t hash_(const char* w, size_t len) {
+    uint64_t h = 0xcbf29ce484222325ull;  // FNV-1a
+    for (size_t i = 0; i < len; ++i)
+      h = (h ^ static_cast<uint8_t>(w[i])) * 0x100000001b3ull;
+    h ^= h >> 29;
+    return h ? h : 1;
+  }
+
+  void grow_() {
+    std::vector<Slot> old(slots_.size() * 2);
+    old.swap(slots_);
+    const size_t mask = slots_.size() - 1;
+    for (const Slot& s : old) {
+      if (s.hash == 0)
+        continue;
+      size_t i = s.hash & mask;
+      while (slots_[i].hash != 0)
+        i = (i + 1) & mask;
+      slots_[i] = s;
+    }
+  }
+
+  std::vector<Slot> slots_;
+  size_t used_ = 0;
+  std::unordered_map<std::string, std::string> long_;
+};
+
+}  // namespace
+
 size_t find_hyphen_break(const IFont& font, const char* word_ptr, size_t len, FontStyle style, uint8_t size_pct,
                          HyphenationLang lang, uint16_t avail, bool& out_prefix_has_hyphen) {
   out_prefix_has_hyphen = false;
@@ -263,25 +356,20 @@ size_t find_hyphen_break(const IFont& font, const char* word_ptr, size_t len, Fo
   int n;
   {
     // Liang depends on the word alone, and a bake hyphenates the same words
-    // over and over (four layouts, every re-wrap). Memoised per thread, as
-    // [count][positions...] in one byte pool (a position is < kMaxWordLen):
-    // the paginator runs one layout per thread. Only English has patterns (key
+    // over and over (four layouts, every re-wrap). Memoised per thread (the
+    // paginator runs one layout per thread). Only English has patterns (key
     // by language too if another is added).
-    thread_local std::unordered_map<std::string, uint32_t> memo;
-    thread_local std::vector<uint8_t> pool;
-    auto [it, fresh] = memo.try_emplace(std::string(buf, hyph_len), static_cast<uint32_t>(pool.size()));
-    if (fresh) {
-      n = hyphenate_word(buf, hyph_len, lang, positions, static_cast<int>(kMaxWordLen));
-      if (n < 0)
-        n = 0;
-      pool.push_back(static_cast<uint8_t>(n));
-      for (int i = 0; i < n; ++i)
-        pool.push_back(static_cast<uint8_t>(positions[i]));
-    } else {
-      const uint8_t* m = pool.data() + it->second;
+    thread_local HyphenMemo memo;
+    const uint8_t* m = memo.find(buf, hyph_len);
+    if (m) {
       n = m[0];
       for (int i = 0; i < n; ++i)
         positions[i] = m[1 + i];
+    } else {
+      n = hyphenate_word(buf, hyph_len, lang, positions, static_cast<int>(kMaxWordLen));
+      if (n < 0)
+        n = 0;
+      memo.add(buf, hyph_len, positions, n);
     }
   }
   if (n <= 0)
