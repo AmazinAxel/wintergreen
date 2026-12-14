@@ -46,9 +46,9 @@ class Book {
     return epub_;
   }
 
-  // Direct access to the underlying ZIP file handle (benchmark/tools only).
-  IZipFile& file() {
-    return file_;
+  // The EPUB's path, for readers that want a file handle of their own.
+  const std::string& path() const {
+    return path_;
   }
 
   // The cover writers touch only the cover's own state and file handle: one

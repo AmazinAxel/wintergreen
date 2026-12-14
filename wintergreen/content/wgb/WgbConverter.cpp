@@ -1,5 +1,7 @@
 #include "WgbConverter.h"
 
+#include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -342,23 +344,62 @@ bool convert_epub_to_wgb_streaming(Book& book, const char* output_path, const st
   // 160 MHz core the first time a figure appeared; and wrote the result back to
   // the SD card so it would not have to do it twice. None of that exists now, and
   // a book is roughly 70% smaller because the source images were most of it.
+  //
+  // The images decode independently, so they decode in parallel, each worker
+  // reading the EPUB through a file handle of its own; the bitmaps then go to
+  // the writer in image-table order. An entry behind several image refs is
+  // decoded once.
   {
-    for (const auto& m : image_map) {
-      if (writer.image_has_data(m.wgb_idx))
-        continue;  // the same EPUB entry can back several image refs
-      if (m.zip_key >= zip.entry_count())
-        continue;
+    struct Job {
+      uint16_t zip_key;
+      std::vector<uint16_t> wgb_idx;
       DecodedImage img;
-      const ZipEntry& e = zip.entry(m.zip_key);
-      const ImageError err = decode_image_from_entry(book.file(), e, kWgbImageBoxW, kWgbImageBoxH, img, work_buf,
-                                                     work_buf ? (ZipEntryInput::kDecompSize + ZipEntryInput::kDictSize + 1024) : 0,
-                                                     /*scale_to_fill=*/false);
-      if (err != ImageError::Ok || img.data.empty() || img.width == 0 || img.height == 0)
+      bool ok = false;
+    };
+    std::vector<Job> jobs;
+    for (const auto& m : image_map) {
+      if (writer.image_has_data(m.wgb_idx) || m.zip_key >= zip.entry_count())
+        continue;
+      auto same = std::find_if(jobs.begin(), jobs.end(), [&](const Job& j) { return j.zip_key == m.zip_key; });
+      if (same != jobs.end())
+        same->wgb_idx.push_back(m.wgb_idx);
+      else
+        jobs.push_back({m.zip_key, {m.wgb_idx}, {}, false});
+    }
+    std::atomic<size_t> next_job{0};
+    auto decode_jobs = [&] {
+      StdioZipFile file;
+      if (!file.open(book.path().c_str()))
+        return;
+      static constexpr size_t kImageWorkBufSize = ZipEntryInput::kDecompSize + ZipEntryInput::kDictSize + 1024;
+      std::vector<uint8_t> buf(kImageWorkBufSize);
+      for (size_t i; (i = next_job.fetch_add(1)) < jobs.size();) {
+        Job& j = jobs[i];
+        j.ok = decode_image_from_entry(file, zip.entry(j.zip_key), kWgbImageBoxW, kWgbImageBoxH, j.img, buf.data(),
+                                       buf.size(), /*scale_to_fill=*/false) == ImageError::Ok &&
+               !j.img.data.empty() && j.img.width != 0 && j.img.height != 0;
+      }
+    };
+    const size_t workers =
+        std::min<size_t>(jobs.size(), std::max(1u, std::thread::hardware_concurrency()));
+    std::vector<std::thread> pool;
+    for (size_t w = 1; w < workers; ++w)
+      pool.emplace_back(decode_jobs);
+    if (workers > 0)
+      decode_jobs();
+    for (std::thread& t : pool)
+      t.join();
+
+    for (Job& j : jobs) {
+      if (!j.ok)
         continue;  // leave data_size 0; the reader draws blank space for that image
       // The stored size is the drawn size: layout reads these dimensions back out
       // of the image table and scale_image() never enlarges.
-      writer.update_image_size(m.wgb_idx, img.width, img.height);
-      writer.set_image_data(m.wgb_idx, std::move(img.data));
+      for (size_t k = 0; k < j.wgb_idx.size(); ++k) {
+        writer.update_image_size(j.wgb_idx[k], j.img.width, j.img.height);
+        writer.set_image_data(j.wgb_idx[k], k + 1 < j.wgb_idx.size() ? std::vector<uint8_t>(j.img.data)
+                                                                     : std::move(j.img.data));
+      }
     }
   }
 
