@@ -8,6 +8,7 @@
 #include <fstream>
 #include <map>
 #include <sstream>
+#include <unordered_map>
 
 #include "labels.h"
 #include "miniz.h"
@@ -324,22 +325,29 @@ void Review::propose_chapters(bool fresh) {
   // An id on <html> or <body> is the file's first byte, and the converter's
   // parser never reports those ids (calibre books put every chapter anchor on
   // <body>), so it is cleared rather than kept.
+  //
+  // Each file's ids are indexed once (first occurrence: document position, on
+  // <html>/<body>), not walked again for every entry in it.
+  std::map<uint16_t, std::unordered_map<std::string, std::pair<int, bool>>> ids_by_sp;
   for (T& e : t) {
     if (e.frag.empty())
       continue;
-    const Doc* d = doc(spine_paths_[e.sp]);
-    int pos = 0;
-    bool at_top = false;
-    if (d) {
-      for (const Node* n : d->all()) {
-        ++pos;
-        const std::string* id = n->attr("id");
-        if (id && *id == e.frag) {
-          at_top = n->name == "html" || n->name == "body";
-          e.order = at_top ? -1 : pos;
-          break;
+    auto [slot, fresh] = ids_by_sp.try_emplace(e.sp);
+    auto& ids = slot->second;
+    if (fresh) {
+      if (const Doc* d = doc(spine_paths_[e.sp])) {
+        int pos = 0;
+        for (const Node* n : d->all()) {
+          ++pos;
+          if (const std::string* id = n->attr("id"))
+            ids.try_emplace(*id, pos, n->name == "html" || n->name == "body");
         }
       }
+    }
+    bool at_top = false;
+    if (const auto f = ids.find(e.frag); f != ids.end()) {
+      at_top = f->second.second;
+      e.order = at_top ? -1 : f->second.first;
     }
     if (at_top) {
       e.frag.clear();
