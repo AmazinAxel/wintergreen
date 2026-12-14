@@ -663,9 +663,11 @@ static int32_t extend_val(uint32_t bits, uint8_t size) {
 // Block decoding
 // ---------------------------------------------------------------------------
 
+// blk must arrive all zero; on success last_k is the highest zigzag index
+// written, so the caller can clear just blk[ZZ[0..last_k]] afterwards.
 static const char* decode_block(BitReader& r, const HuffTable& dc_ht, const HuffTable& ac_ht, int32_t& dc_pred,
-                                const uint16_t qt[64], int32_t blk[64], int se, uint8_t al) {
-  std::memset(blk, 0, 64 * sizeof(int32_t));
+                                const uint16_t qt[64], int32_t blk[64], int se, uint8_t al, int& last_k) {
+  last_k = 0;
 
   uint8_t dc_size = huff_decode(r, dc_ht);
   if (r.error())
@@ -700,6 +702,7 @@ static const char* decode_block(BitReader& r, const HuffTable& dc_ht, const Huff
         uint32_t bits = r.read_bits(size);
         int32_t val = extend_val(bits, size);
         blk[ZZ[k]] = val * (1 << al) * static_cast<int32_t>(qt[k]);
+        last_k = k;
         ++k;
       }
     }
@@ -748,7 +751,8 @@ static inline uint8_t idct_clamp(int32_t x) {
   return static_cast<uint8_t>(x < 0 ? 0 : (x > 255 ? 255 : x));
 }
 
-static void idct(const int32_t block[64], uint8_t out[64]) {
+// Writes the 8x8 pixels to out, rows `stride` bytes apart.
+static void idct(const int32_t block[64], uint8_t* out, size_t stride) {
   int32_t ws[64];
 
   // Row pass
@@ -799,8 +803,8 @@ static void idct(const int32_t block[64], uint8_t out[64]) {
 
     if (!d1 && !d2 && !d3 && !d4 && !d5 && !d6 && !d7) {
       uint8_t v = idct_clamp(idct_descale(d0, IDCT_P1 + 3) + 128);
-      out[col] = out[col + 8] = out[col + 16] = out[col + 24] = v;
-      out[col + 32] = out[col + 40] = out[col + 48] = out[col + 56] = v;
+      for (int k = 0; k < 8; ++k)
+        out[col + k * stride] = v;
       continue;
     }
 
@@ -823,15 +827,31 @@ static void idct(const int32_t block[64], uint8_t out[64]) {
     o3 += s1 + s4;
 
     int32_t sh = IDCT_CB + IDCT_P1 + 3;
-    out[col] = idct_clamp(idct_descale(t10 + o3, sh) + 128);
-    out[col + 56] = idct_clamp(idct_descale(t10 - o3, sh) + 128);
-    out[col + 8] = idct_clamp(idct_descale(t11 + o2, sh) + 128);
-    out[col + 48] = idct_clamp(idct_descale(t11 - o2, sh) + 128);
-    out[col + 16] = idct_clamp(idct_descale(t12 + o1, sh) + 128);
-    out[col + 40] = idct_clamp(idct_descale(t12 - o1, sh) + 128);
-    out[col + 24] = idct_clamp(idct_descale(t13 + o0, sh) + 128);
-    out[col + 32] = idct_clamp(idct_descale(t13 - o0, sh) + 128);
+    out[col + 0 * stride] = idct_clamp(idct_descale(t10 + o3, sh) + 128);
+    out[col + 7 * stride] = idct_clamp(idct_descale(t10 - o3, sh) + 128);
+    out[col + 1 * stride] = idct_clamp(idct_descale(t11 + o2, sh) + 128);
+    out[col + 6 * stride] = idct_clamp(idct_descale(t11 - o2, sh) + 128);
+    out[col + 2 * stride] = idct_clamp(idct_descale(t12 + o1, sh) + 128);
+    out[col + 5 * stride] = idct_clamp(idct_descale(t12 - o1, sh) + 128);
+    out[col + 3 * stride] = idct_clamp(idct_descale(t13 + o0, sh) + 128);
+    out[col + 4 * stride] = idct_clamp(idct_descale(t13 - o0, sh) + 128);
   }
+}
+
+// IDCT a decoded block into out (rows `stride` bytes apart), then zero it for
+// the next block (last_k: decode_block's highest zigzag index written).
+static void emit_block(int32_t block[64], int last_k, uint8_t* out, size_t stride) {
+  if (last_k == 0) {
+    // DC only: exactly what idct() gives, since every row and column of it
+    // takes the all-AC-zero shortcut there.
+    const uint8_t v = idct_clamp(idct_descale(block[0] * (1 << IDCT_P1), IDCT_P1 + 3) + 128);
+    for (int row = 0; row < 8; ++row)
+      std::memset(out + row * stride, v, 8);
+    block[0] = 0;
+    return;
+  }
+  idct(block, out, stride);
+  std::memset(block, 0, 64 * sizeof(int32_t));
 }
 
 // ---------------------------------------------------------------------------
@@ -912,8 +932,8 @@ static const char* decode_luma(const JpegState& st, BitReader& r, GrayPlane& pla
   plane.data.assign(static_cast<size_t>(w) * static_cast<size_t>(h), 0);
 
   int32_t dc_pred[MAX_COMP] = {};
-  int32_t block[64];
-  uint8_t pix[64];
+  int32_t block[64] = {};  // all zero between blocks (emit_block clears it)
+  int last_k = 0;
   uint32_t mcu_cnt = 0;
   uint32_t total_mcus = static_cast<uint32_t>(mcus_x) * static_cast<uint32_t>(mcus_y);
 
@@ -926,13 +946,10 @@ static const char* decode_luma(const JpegState& st, BitReader& r, GrayPlane& pla
         int ci = st.scan_order[0];
         const Component& c = st.comp[ci];
         const char* e = decode_block(r, st.dc_huff[c.dc_tbl], st.ac_huff[c.ac_tbl], dc_pred[ci], st.qt[c.qt_idx], block,
-                                     st.scan_se, st.scan_al);
+                                     st.scan_se, st.scan_al, last_k);
         if (e)
           return e;
-        idct(block, pix);
-        int bx = mcu_col * 8;
-        for (int row = 0; row < 8; ++row)
-          std::memcpy(y_row.get() + row * row_w + bx, pix + row * 8, 8);
+        emit_block(block, last_k, y_row.get() + mcu_col * 8, static_cast<size_t>(row_w));
       } else {
         // Interleaved: h_samp × v_samp blocks per component per MCU.
         for (int sci = 0; sci < st.scan_num_comp; ++sci) {
@@ -944,14 +961,12 @@ static const char* decode_luma(const JpegState& st, BitReader& r, GrayPlane& pla
             for (int bh = 0; bh < c.h_samp; ++bh) {
               if (is_y) {
                 const char* e = decode_block(r, st.dc_huff[c.dc_tbl], st.ac_huff[c.ac_tbl], dc_pred[ci],
-                                             st.qt[c.qt_idx], block, st.scan_se, st.scan_al);
+                                             st.qt[c.qt_idx], block, st.scan_se, st.scan_al, last_k);
                 if (e)
                   return e;
-                idct(block, pix);
-                int bx = mcu_col * mcu_w + bh * 8;
-                int by = bv * 8;
-                for (int row = 0; row < 8; ++row)
-                  std::memcpy(y_row.get() + (by + row) * row_w + bx, pix + row * 8, 8);
+                const size_t bx = static_cast<size_t>(mcu_col * mcu_w + bh * 8);
+                const size_t by = static_cast<size_t>(bv * 8);
+                emit_block(block, last_k, y_row.get() + by * row_w + bx, static_cast<size_t>(row_w));
               } else {
                 const char* e = skip_block(r, st.dc_huff[c.dc_tbl], st.ac_huff[c.ac_tbl], dc_pred[ci], st.scan_se);
                 if (e)
