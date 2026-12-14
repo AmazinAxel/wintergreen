@@ -40,6 +40,7 @@
 #include "driver/usb_serial_jtag.h"
 #include "esp_pm.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "ui_wake.h"
 #include "verify_file.h"
@@ -57,6 +58,10 @@ inline constexpr uint32_t kStallMs = 5000;
 inline wintergreen::Application* g_app = nullptr;
 inline wintergreen::DrawBuffer* g_buf = nullptr;
 inline volatile bool g_busy = false;
+// The receiver saw the magic and waits on g_go: poll() starts the session from
+// the UI thread, between frames (see poll()).
+inline volatile bool g_want = false;
+inline SemaphoreHandle_t g_go = nullptr;
 
 inline bool read_(void* dst, size_t n) {
   auto* p = static_cast<uint8_t*>(dst);
@@ -171,11 +176,7 @@ inline void session_() {
   if (esp_pm_lock_create(ESP_PM_CPU_FREQ_MAX, 0, "usb", &cpu_lock) == ESP_OK)
     esp_pm_lock_acquire(cpu_lock);
 
-  auto& index = BookIndex::instance();
-  g_buf->wait_panel_idle();
-  if (index.entries().empty())
-    index.load(g_app->index_path());
-
+  auto& index = BookIndex::instance();  // loaded by poll() before the hand-over
   bool index_changed = false;
   auto* chunk = static_cast<uint8_t*>(std::malloc(kChunk));
   if (chunk) {
@@ -210,8 +211,9 @@ inline void task_(void*) {
     if (matched < sizeof(kMagic))
       continue;
     matched = 0;
-    g_busy = true;
-    ui_wake();  // poll() starts holding off sleep now
+    g_want = true;
+    ui_wake();  // poll() hands the index over at once, between frames
+    xSemaphoreTake(g_go, portMAX_DELAY);
     session_();
     g_busy = false;
     ui_wake();  // the book list repaints with the new books now
@@ -226,13 +228,36 @@ inline void start(wintergreen::Application& app, wintergreen::DrawBuffer& buf) {
   usb_serial_jtag_driver_config_t cfg = {};
   cfg.tx_buffer_size = 256;
   cfg.rx_buffer_size = kChunk + 1024;
-  if (usb_serial_jtag_driver_install(&cfg) != ESP_OK)
+  g_go = xSemaphoreCreateBinary();
+  if (!g_go || usb_serial_jtag_driver_install(&cfg) != ESP_OK)
     return;
   xTaskCreate(task_, "wg_usb", 4096, nullptr, 4, nullptr);
 }
 
-// Every UI frame: no auto-sleep or low-battery cutoff mid-file.
-inline void poll() {
+// Every UI frame, before input: no auto-sleep or low-battery cutoff mid-file.
+//
+// **The session starts here, on the UI thread, not on the receiver's.** The
+// receiver mutates and saves BookIndex from its own task; when it set g_busy
+// itself the UI thread could be mid-frame, still taking input and possibly
+// inside BookIndex: a deferred flush_persist() saving the index, or loading it,
+// while the receiver loaded or added to it. Between frames nothing of the UI's
+// is: what the UI owes the card is written now (a reader close's progress
+// would otherwise be overwritten by the session's save), the index is loaded
+// if nothing has yet, and g_busy is set before this frame's input is read, so
+// that frame's buttons are already dead. `defer` (a Wi-Fi sync running, which
+// owns the index too) holds the hand-over until it ends; the host gives up
+// waiting for 'R' after 3 s and the receiver's first read then times out.
+inline void poll(bool defer = false) {
+  if (g_want && !defer && g_app && g_buf) {
+    g_want = false;
+    g_buf->wait_panel_idle();  // card access below (SD shares SPI2)
+    g_app->flush_persist();
+    auto& index = wintergreen::BookIndex::instance();
+    if (index.entries().empty())
+      index.load(g_app->index_path());
+    g_busy = true;
+    xSemaphoreGive(g_go);
+  }
   if (g_busy && g_app)
     g_app->keep_awake();
 }

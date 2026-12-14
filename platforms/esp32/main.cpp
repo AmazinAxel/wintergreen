@@ -181,7 +181,7 @@ extern "C" void app_main(void) {
     // the radio with files half written), and reconnect the clicker once a
     // sync that dropped it has finished.
     wg_sync::poll();
-    wg_usb::poll();
+    wg_usb::poll(wg_sync::active());  // a USB session waits for a sync to end
 
     // Every button is dead while a sync or USB copy runs, power included (owner's
     // call): no sleeping or navigating away mid-download. Both always end on their
