@@ -51,20 +51,21 @@ class Bytes {
     v_[n_++] = static_cast<uint8_t>(x);
     v_[n_++] = static_cast<uint8_t>(x >> 8);
   }
-  void append(const Bytes& o) {
-    if (n_ + o.n_ > v_.size())
-      grow_(o.n_);
-    std::memcpy(v_.data() + n_, o.v_.data(), o.n_);
-    n_ += o.n_;
+  // k zero bytes at `at`, moving what follows.
+  void open_gap(size_t at, size_t k) {
+    if (n_ + k > v_.size())
+      grow_(k);
+    std::memmove(v_.data() + at + k, v_.data() + at, n_ - at);
+    std::memset(v_.data() + at, 0, k);
+    n_ += k;
+  }
+  void skip(size_t k) {
+    if (n_ + k > v_.size())
+      grow_(k);
+    n_ += k;
   }
   size_t size() const {
     return n_;
-  }
-  bool empty() const {
-    return n_ == 0;
-  }
-  void clear() {
-    n_ = 0;
   }
   uint8_t* data() {
     return v_.data();
@@ -84,8 +85,8 @@ class Bytes {
 // table were never drawn, so they are not stored.
 bool serialize_page(const PageContent& pc, const BitmapFontSet& fset, uint16_t image_count, std::vector<uint8_t>& dst,
                     std::string& err) {
-  thread_local std::vector<uint8_t> out_buf, glyph_buf;
-  Bytes out(out_buf), glyphs(glyph_buf);
+  thread_local std::vector<uint8_t> out_buf;
+  Bytes out(out_buf);
   out.u16(0);
   uint16_t items = 0;
   uint8_t cur_flags = 0;  // word flags in force; carried across lines
@@ -143,7 +144,14 @@ bool serialize_page(const PageContent& pc, const BitmapFontSet& fset, uint16_t i
         base -= static_cast<int>(f->y_advance(100)) * 20 / 100;
       else if (w.vertical_align == VerticalAlign::Sub)
         base += static_cast<int>(f->y_advance(100)) * 20 / 100;
-      glyphs.clear();
+      // The word's header (length, flags if they change, ink columns) is
+      // reserved in its short form and filled in once the glyphs are written
+      // straight after it.
+      const uint8_t new_flags = flags != cur_flags ? kWgbFlagsFollow : 0;
+      const size_t hdr_at = out.size();
+      const size_t hdr_len = 1 + (new_flags ? 1 : 0) + 3;
+      out.skip(hdr_len);
+      const size_t glyphs_at = out.size();
       const BitmapFont::Styled sf = f->styled(w.style);
       int cursor_q = x * 4, prev_idx = -1, prev_pen = x;
       int ink_l = INT_MAX, ink_r = INT_MIN;
@@ -155,12 +163,12 @@ bool serialize_page(const PageContent& pc, const BitmapFontSet& fset, uint16_t i
         }
         cursor_q += sf.kerning_q(prev_idx, idx);
         const int pen = (cursor_q + 2) / 4;
-        if (!glyphs.empty()) {
+        if (out.size() != glyphs_at) {
           if (pen - prev_pen < -128 || pen - prev_pen > 127) {
             err = "glyph step does not fit its display-list record";
             return false;
           }
-          glyphs.u8(static_cast<uint8_t>(static_cast<int8_t>(pen - prev_pen)));
+          out.u8(static_cast<uint8_t>(static_cast<int8_t>(pen - prev_pen)));
         }
         const GlyphData g = sf.glyph_data_at(idx);
         if (g.bits) {
@@ -171,10 +179,10 @@ bool serialize_page(const PageContent& pc, const BitmapFontSet& fset, uint16_t i
         }
         const int v = idx < 0 ? kWgbNoGlyph : idx;
         if (v < 0x80) {
-          glyphs.u8(static_cast<uint8_t>(v));
+          out.u8(static_cast<uint8_t>(v));
         } else {
-          glyphs.u8(static_cast<uint8_t>(0x80 | (v >> 8)));
-          glyphs.u8(static_cast<uint8_t>(v));
+          out.u8(static_cast<uint8_t>(0x80 | (v >> 8)));
+          out.u8(static_cast<uint8_t>(v));
         }
         cursor_q += g.advance_width;
         cursor_q = ((cursor_q + 2) / 4) * 4;
@@ -189,24 +197,27 @@ bool serialize_page(const PageContent& pc, const BitmapFontSet& fset, uint16_t i
       }
       // Conservative clamp: a box only ever grows.
       ink_l = std::max(-128, std::min(ink_l, 127));
-      if (glyphs.size() > 0xFFFF) {
+      const size_t nglyphs = out.size() - glyphs_at;
+      if (nglyphs > 0xFFFF) {
         err = "word does not fit its display-list record";
         return false;
       }
-      const uint8_t new_flags = flags != cur_flags ? kWgbFlagsFollow : 0;
-      if (glyphs.size() >= kWgbLongWord) {
-        out.u8(kWgbLongWord | new_flags);
-        out.u16(static_cast<uint16_t>(glyphs.size()));
+      uint8_t* h = out.data() + hdr_at;
+      if (nglyphs >= kWgbLongWord) {
+        out.open_gap(hdr_at + 1, 2);  // the length's two bytes
+        h = out.data() + hdr_at;
+        *h++ = kWgbLongWord | new_flags;
+        wgb_write_u16(h, static_cast<uint16_t>(nglyphs));
+        h += 2;
       } else {
-        out.u8(static_cast<uint8_t>(glyphs.size()) | new_flags);
+        *h++ = static_cast<uint8_t>(nglyphs) | new_flags;
       }
       if (new_flags) {
-        out.u8(flags);
+        *h++ = flags;
         cur_flags = flags;
       }
-      out.u8(static_cast<uint8_t>(static_cast<int8_t>(ink_l)));
-      out.u16(static_cast<uint16_t>(std::max(ink_r, 0)));
-      out.append(glyphs);
+      *h++ = static_cast<uint8_t>(static_cast<int8_t>(ink_l));
+      wgb_write_u16(h, static_cast<uint16_t>(std::max(ink_r, 0)));
     }
     if (ink_up > 0xFF || ink_down > 0xFF) {
       err = "line does not fit its display-list record";
