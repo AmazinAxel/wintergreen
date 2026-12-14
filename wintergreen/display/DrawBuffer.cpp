@@ -268,11 +268,19 @@ bool DrawBuffer::show_sleep_image_embedded() {
   const int cols = std::min(w, DisplayFrame::kPanelWidth);
   // Anything the image does not cover stays white.
   memset(buf_, 0xFF, kBufSize);
+  // 0 = white, 1 = light, 2 = dark, 3 = black; threshold at the midpoint, so a
+  // pixel is black when its high bit is set. Two source bytes (8 pixels) make
+  // one destination byte; a last partial byte goes pixel by pixel.
+  const auto dark4 = [](uint8_t s) {
+    return static_cast<unsigned>(((s >> 4) & 0x8) | ((s >> 3) & 0x4) | ((s >> 2) & 0x2) | ((s >> 1) & 0x1));
+  };
+  const int whole = cols / 8;
   for (int y = 0; y < rows; ++y) {
     const uint8_t* src_row = data + static_cast<size_t>(y) * src_stride;
     uint8_t* dst = buf_ + static_cast<size_t>(y) * kStride;
-    for (int x = 0; x < cols; ++x) {
-      // 0 = white, 1 = light, 2 = dark, 3 = black; threshold at the midpoint.
+    for (int b = 0; b < whole; ++b)
+      dst[b] = static_cast<uint8_t>(~((dark4(src_row[2 * b]) << 4) | dark4(src_row[2 * b + 1])));
+    for (int x = whole * 8; x < cols; ++x) {
       const uint8_t v = (src_row[x / 4] >> (6 - (x % 4) * 2)) & 0x3;
       if (v >= 2)
         dst[x / 8] &= static_cast<uint8_t>(~(0x80u >> (x % 8)));
