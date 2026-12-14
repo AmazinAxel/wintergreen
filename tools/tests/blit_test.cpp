@@ -30,6 +30,32 @@ static void ref_set(std::vector<uint8_t>& fb, int px, int py, bool white) {
   d = white ? (d | m) : (d & ~m);
 }
 
+// First visible pixel where the panel frame and the reference differ; false
+// if none. Whole bytes are compared first (only each row's leading byte holds
+// hidden columns), then a mismatch is located pixel by pixel: same verdict as
+// a per-pixel walk, without paying for one on every frame.
+static bool first_diff(const uint8_t* fb, const std::vector<uint8_t>& ref, int& out_px, int& out_py) {
+  static_assert(DisplayFrame::kPanelOffsetX < 8 &&
+                    DisplayFrame::kPanelOffsetX + DisplayFrame::kPhysicalWidth == DisplayFrame::kStride * 8,
+                "hidden columns only in each row's first byte");
+  const uint8_t first = static_cast<uint8_t>(0xFFu >> DisplayFrame::kPanelOffsetX);
+  for (int py = 0; py < DisplayFrame::kPhysicalHeight; ++py) {
+    const size_t row = static_cast<size_t>(py) * DisplayFrame::kStride;
+    if (!((fb[row] ^ ref[row]) & first) && !std::memcmp(fb + row + 1, ref.data() + row + 1, DisplayFrame::kStride - 1))
+      continue;
+    for (int px = 0; px < DisplayFrame::kPhysicalWidth; ++px) {
+      const int b = px + DisplayFrame::kPanelOffsetX;
+      const bool got = (fb[row + b / 8] >> (7 - (b & 7))) & 1;
+      if (got != ref_bit(ref, px, py)) {
+        out_px = px;
+        out_py = py;
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 int main() {
   std::srand(1234);
   CaptureDisplay disp;
@@ -75,16 +101,11 @@ int main() {
 
     buf.refresh();
     const uint8_t* fb = disp.last;
-    for (int py = 0; py < DisplayFrame::kPhysicalHeight; ++py)
-      for (int px = 0; px < DisplayFrame::kPhysicalWidth; ++px) {
-        const int b = px + DisplayFrame::kPanelOffsetX;
-        const bool got = (fb[static_cast<size_t>(py) * DisplayFrame::kStride + b / 8] >> (7 - (b & 7))) & 1;
-        if (got != ref_bit(ref, px, py)) {
-          std::fprintf(stderr, "iter %d rot %d at (%d,%d): w=%d h=%d x=%d y=%d\n", iter, static_cast<int>(rot), px, py,
-                       w, h, x, y);
-          return 1;
-        }
-      }
+    if (int px, py; first_diff(fb, ref, px, py)) {
+      std::fprintf(stderr, "iter %d rot %d at (%d,%d): w=%d h=%d x=%d y=%d\n", iter, static_cast<int>(rot), px, py, w,
+                   h, x, y);
+      return 1;
+    }
     // Bytes outside the visible columns must never be written.
     for (int py = 0; py < DisplayFrame::kPhysicalHeight; ++py) {
       const uint8_t first = fb[static_cast<size_t>(py) * DisplayFrame::kStride];
@@ -135,16 +156,11 @@ int main() {
     }
 
     buf.refresh();
-    for (int py = 0; py < DisplayFrame::kPhysicalHeight; ++py)
-      for (int px = 0; px < DisplayFrame::kPhysicalWidth; ++px) {
-        const int b = px + DisplayFrame::kPanelOffsetX;
-        const bool got = (disp.last[static_cast<size_t>(py) * DisplayFrame::kStride + b / 8] >> (7 - (b & 7))) & 1;
-        if (got != ref_bit(ref, px, py)) {
-          std::fprintf(stderr, "text iter %d rot %d at (%d,%d) x=%d base=%d\n", iter, static_cast<int>(rot), px, py, x,
-                       base);
-          return 1;
-        }
-      }
+    if (int px, py; first_diff(disp.last, ref, px, py)) {
+      std::fprintf(stderr, "text iter %d rot %d at (%d,%d) x=%d base=%d\n", iter, static_cast<int>(rot), px, py, x,
+                   base);
+      return 1;
+    }
   }
   std::puts("blit ok");
   return 0;
