@@ -2,7 +2,6 @@
 
 #include <cstdint>
 
-#include "esp_heap_caps.h"
 #include <optional>
 
 #include "esp_adc/adc_cali.h"

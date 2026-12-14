@@ -47,7 +47,6 @@
 #include "wintergreen/Application.h"
 #include "wintergreen/content/BookIndex.h"
 #include "wintergreen/display/DrawBuffer.h"
-#include "wintergreen/screens/MainMenu.h"
 
 namespace wg_usb {
 
