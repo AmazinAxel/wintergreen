@@ -231,7 +231,6 @@ enum class MediaType : uint8_t {
   Image,
   Xhtml,
   Css,
-  Ncx,
   Unknown,
 };
 
@@ -242,8 +241,6 @@ MediaType parse_media_type(const std::string& s) {
     return MediaType::Xhtml;
   if (s == "text/css")
     return MediaType::Css;
-  if (s == "application/x-dtbncx+xml")
-    return MediaType::Ncx;
   return MediaType::Unknown;
 }
 
@@ -261,34 +258,7 @@ static uint32_t fnv1a(const char* data, size_t len) {
 // sub-parsers. This avoids XmlReader buffer state issues where nested parse
 // functions break on large OPFs (e.g. 77K+ bytes with 500+ manifest items).
 
-// Decode basic HTML entities (used by NCX and OPF parsers)
-
-// Normalize a path by resolving ".." segments (e.g. "OEBPS/ncx/../Text/ch01.xhtml" → "OEBPS/Text/ch01.xhtml").
-static std::string normalize_path(const std::string& path) {
-  std::vector<std::string_view> parts;
-  std::string_view sv(path);
-  size_t start = 0;
-  for (size_t i = 0; i <= sv.size(); ++i) {
-    if (i == sv.size() || sv[i] == '/') {
-      auto seg = sv.substr(start, i - start);
-      if (seg == "..") {
-        if (!parts.empty())
-          parts.pop_back();
-      } else if (!seg.empty() && seg != ".") {
-        parts.push_back(seg);
-      }
-      start = i + 1;
-    }
-  }
-  std::string result;
-  for (size_t i = 0; i < parts.size(); ++i) {
-    if (i)
-      result += '/';
-    result.append(parts[i].data(), parts[i].size());
-  }
-  return result;
-}
-
+// Decode basic HTML entities.
 static std::string decode_entities(const std::string& text) {
   std::string result;
   result.reserve(text.size());
@@ -340,77 +310,7 @@ static std::string normalize_whitespace(const std::string& s) {
   return out;
 }
 
-// Parse NCX table of contents
-static EpubError parse_ncx(IZipFile& file, const ZipReader& zip, const ZipEntry& entry, const std::string& root_dir,
-                           TableOfContents& toc, uint8_t* work_buf, size_t work_buf_size, uint8_t* xml_buf,
-                           size_t xml_buf_size) {
-  ZipEntryInput zip_input;
-  if (zip_input.open(file, entry, work_buf, work_buf_size) != ZipError::Ok)
-    return EpubError::ZipError;
-
-  XmlReader reader;
-  if (reader.open(zip_input, xml_buf, xml_buf_size) != XmlError::Ok)
-    return EpubError::XmlError;
-
-  // Simple NCX parsing: find navPoint → navLabel → text, content[@src]
-  // nav_depth tracks nesting so sub-chapters carry a non-zero depth.
-  std::string current_label;
-  int nav_depth = 0;  // current nesting level (0 = outside any navPoint)
-  bool in_nav_label = false;
-
-  XmlEvent ev;
-  while (reader.next_event(ev) == XmlError::Ok) {
-    if (ev.type == XmlEventType::EndOfFile)
-      break;
-
-    if (ev.type == XmlEventType::StartElement) {
-      if (sv_eq(ev.name, "navPoint")) {
-        ++nav_depth;
-        current_label.clear();
-      } else if (nav_depth > 0 && sv_eq(ev.name, "navLabel")) {
-        in_nav_label = true;
-      } else if (in_nav_label && sv_eq(ev.name, "text")) {
-        XmlEvent text;
-        if (reader.next_event(text) == XmlError::Ok && text.type == XmlEventType::Text) {
-          current_label = normalize_whitespace(decode_entities(sv_to_string(text.content)));
-        }
-      } else if (nav_depth > 0 && sv_eq(ev.name, "content")) {
-        auto src = sv_to_string(ev.attrs.get("src"));
-        if (!src.empty()) {
-          // Separate fragment from path
-          std::string fragment;
-          auto hash = src.find('#');
-          if (hash != std::string::npos) {
-            fragment = src.substr(hash + 1);
-            src = src.substr(0, hash);
-          }
-
-          std::string full_path = normalize_path(root_dir + src);
-          int idx = -1;
-          for (size_t i = 0; i < zip.entry_count(); ++i) {
-            if (zip.entry(i).name == full_path) {
-              idx = static_cast<int>(i);
-              break;
-            }
-          }
-          if (idx >= 0) {
-            uint8_t depth = static_cast<uint8_t>(nav_depth - 1 < 255 ? nav_depth - 1 : 255);
-            toc.add_entry(current_label, static_cast<uint16_t>(idx), depth, fragment);
-          }
-        }
-      }
-    } else if (ev.type == XmlEventType::EndElement) {
-      if (sv_eq(ev.name, "navPoint"))
-        --nav_depth;
-      if (sv_eq(ev.name, "navLabel"))
-        in_nav_label = false;
-    }
-  }
-  return EpubError::Ok;
-}
-
-EpubError Epub::parse_opf(IZipFile& file, const std::string& opf_path, uint8_t* work_buf, uint8_t* xml_buf,
-                          bool parse_css_ncx) {
+EpubError Epub::parse_opf(IZipFile& file, const std::string& opf_path, uint8_t* work_buf, uint8_t* xml_buf) {
   auto* entry = zip_.find(opf_path);
   if (!entry)
     return EpubError::ContentOpfMissing;
@@ -441,9 +341,6 @@ EpubError Epub::parse_opf(IZipFile& file, const std::string& opf_path, uint8_t* 
   int cover_prop_idx = -1;   // properties contains cover-image
   int cover_id_idx = -1;     // manifest id is literally "cover"
   int cover_name_idx = -1;   // href basename starts with "cover"
-  int ncx_file_idx = -1;
-  std::string toc_id_ref;
-  uint32_t ncx_id_hash = 0;
 
   enum class Section { None, Metadata, Manifest, Spine } section = Section::None;
 
@@ -464,7 +361,6 @@ EpubError Epub::parse_opf(IZipFile& file, const std::string& opf_path, uint8_t* 
         continue;
       } else if (sv_eq(ev.name, "spine") || sv_eq(ev.name, "opf:spine")) {
         section = Section::Spine;
-        toc_id_ref = sv_to_string(ev.attrs.get("toc"));
         continue;
       }
 
@@ -516,10 +412,6 @@ EpubError Epub::parse_opf(IZipFile& file, const std::string& opf_path, uint8_t* 
             manifest.push_back({h, static_cast<int16_t>(idx)});
 
             auto mt = parse_media_type(std::string(mt_sv.data, mt_sv.length));
-            if (mt == MediaType::Ncx) {
-              ncx_file_idx = idx;
-              ncx_id_hash = h;
-            }
             // Resolve cover inline (metadata is parsed before manifest)
             if (metadata_.cover_id.has_value() && id.length == metadata_.cover_id->size() &&
                 std::string(id.data, id.length) == *metadata_.cover_id) {
@@ -568,27 +460,6 @@ EpubError Epub::parse_opf(IZipFile& file, const std::string& opf_path, uint8_t* 
   if (cover_idx_ < 0)
     cover_idx_ = cover_prop_idx >= 0 ? cover_prop_idx : (cover_id_idx >= 0 ? cover_id_idx : cover_name_idx);
 
-  if (!toc_id_ref.empty() && ncx_file_idx >= 0) {
-    if (fnv1a(toc_id_ref.data(), toc_id_ref.size()) != ncx_id_hash)
-      ncx_file_idx = -1;
-  }
-
-  manifest.clear();
-  manifest.shrink_to_fit();
-
-  if (!parse_css_ncx)
-    return EpubError::Ok;
-
-  if (ncx_file_idx >= 0) {
-    auto& ncx_entry = zip_.entry(ncx_file_idx);
-    // NCX src paths are relative to the NCX file's directory, not the OPF root.
-    std::string ncx_dir = root_dir_;
-    auto slash = std::string_view(ncx_entry.name).rfind('/');
-    if (slash != std::string_view::npos)
-      ncx_dir = std::string(ncx_entry.name.data(), slash + 1);
-    parse_ncx(file, zip_, ncx_entry, ncx_dir, toc_, work_buf, kWorkBufSize, xml_buf, kXmlBufSize);
-  }
-
   return EpubError::Ok;
 }
 
@@ -603,12 +474,11 @@ void Epub::close() {
   metadata_ = EpubMetadata{};
   spine_.clear();
   spine_.shrink_to_fit();
-  toc_ = TableOfContents{};
   css_cache_.clear();
   cover_idx_ = -1;
 }
 
-EpubError Epub::open(IZipFile& file, uint8_t* work_buf, uint8_t* xml_buf, bool parse_css_ncx) {
+EpubError Epub::open(IZipFile& file, uint8_t* work_buf, uint8_t* xml_buf) {
   close();  // release previous data
   // Pass work_buf for the central-directory bulk read to avoid a heap
   // allocation that may fail on fragmented ESP32 heap (cd_buf ≤ 48 KB fits).
@@ -629,18 +499,11 @@ EpubError Epub::open(IZipFile& file, uint8_t* work_buf, uint8_t* xml_buf, bool p
     root_dir_.clear();
   }
 
-  err = parse_opf(file, rootfile_path, work_buf, xml_buf, parse_css_ncx);
+  err = parse_opf(file, rootfile_path, work_buf, xml_buf);
   if (err != EpubError::Ok) {
     return err;
   }
 
-  return EpubError::Ok;
-}
-
-EpubError Epub::open_zip_only(IZipFile& file) {
-  close();
-  if (zip_.open(file) != ZipError::Ok)
-    return EpubError::ZipError;
   return EpubError::Ok;
 }
 

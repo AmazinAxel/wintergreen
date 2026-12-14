@@ -10,7 +10,7 @@
 
 namespace wintergreen {
 
-EpubError Book::open(const char* path, uint8_t* work_buf, uint8_t* xml_buf, bool parse_css_ncx) {
+EpubError Book::open(const char* path, uint8_t* work_buf, uint8_t* xml_buf) {
   close();  // release previous resources
   path_ = path;
   if (!file_.open(path))
@@ -33,7 +33,7 @@ EpubError Book::open(const char* path, uint8_t* work_buf, uint8_t* xml_buf, bool
     xml_buf = owned_xml.get();
   }
 
-  return epub_.open(file_, work_buf, xml_buf, parse_css_ncx);
+  return epub_.open(file_, work_buf, xml_buf);
 }
 
 void Book::close() {
