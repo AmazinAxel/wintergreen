@@ -3,9 +3,10 @@ project(wintergreen_tests CXX C)
 
 # Host tests, built by tools/tests/run.sh: every unit test, the book test and
 # the sanitized books pipeline (convert_epubs), all under ASan/UBSan at -O1.
-# The core sources come from tools/books' own list (books_core), so each is
-# compiled once for the tests and the bake alike; only the two firmware-only
-# display sources and the index are listed here.
+# The core sources come from tools/books' own lists (its core_* parts), so each
+# is compiled once for the tests and the bake alike, and a unit-test-only run
+# compiles only the parts the tests link; only the two firmware-only display
+# sources and the index are listed here.
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -35,13 +36,12 @@ endfunction()
 wg_test(json_scan_test)
 wg_test(lut_test)
 wg_test(blit_test gray)
-wg_test(blank_para_test books_core)
-wg_test(stretch_lut_test books_core)
-wg_test(font_test books_core)
-wg_test(labels_test books_core)
-wg_test(book_index_test index books_core)
-wg_test(baked_line_test gray books_core)
-wg_test(gray_page_test gray books_core)
-wg_test(paginate_book_test books_core)
-# convert_epubs comes from tools/books (built as a dependency of the target list
-# run.sh asks for).
+wg_test(blank_para_test core_layout)
+wg_test(stretch_lut_test core_decode)
+wg_test(font_test core_font)
+wg_test(labels_test core_labels)
+wg_test(book_index_test index core_read)
+wg_test(baked_line_test gray core_bake core_font)
+wg_test(gray_page_test gray core_bake core_font)
+wg_test(paginate_book_test core_read)
+# convert_epubs comes from tools/books (built only when run.sh bakes EPUBs).
