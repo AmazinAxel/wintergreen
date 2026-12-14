@@ -59,11 +59,13 @@ class Esp32Runtime final : public wintergreen::IRuntime {
         else
           vTaskDelay(wait);
       } else if (g_ui_wake) {
-        // Overran: still give lower-priority tasks one tick (pdMS_TO_TICKS(1)
-        // rounds to 0 and only yields), but end it on input like the wait
-        // above. This also consumes a give that landed during the long frame
-        // (a BUSY edge, a press), which update() is about to see anyway, so it
-        // no longer ends the next idle wait at once for an extra empty frame.
+        // Overran: block up to one tick so IDLE (the only task below this one)
+        // runs (pdMS_TO_TICKS(1) rounds to 0 and only yields), ended by input
+        // like the wait above. A give that landed during the long frame (a
+        // BUSY edge, a press) is consumed here at once instead, with no tick:
+        // update() is about to see it anyway, and left pending it ended the
+        // next idle wait at once for an extra empty frame. Frames that wait on
+        // the panel block there, so IDLE is not starved by a run of these.
         xSemaphoreTake(g_ui_wake, 1);
       } else {
         vTaskDelay(1);
