@@ -1,6 +1,9 @@
 #include "WgbConverter.h"
 
+#include <cstdio>
 #include <cstring>
+#include <string>
+#include <thread>
 
 #include "../../display/DrawBuffer.h"
 #include "../Book.h"
@@ -150,6 +153,48 @@ bool convert_epub_to_wgb_streaming(Book& book, const char* output_path, const st
   WgbWriter writer;
   if (!writer.open(output_path)) {
     return false;
+  }
+
+  // Extract the covers alongside the WGB if the EPUB has one, each already at
+  // the size its screen draws it: the device never scales a cover. The device
+  // cannot generate these itself for a converted book — there is no EPUB on the
+  // card — so anything not written here is simply absent.
+  //   cover_list.bin   kListCoverW x kListCoverH, book list rows — read 1:1
+  //   cover_home.bin   kHomeCoverW x kHomeCoverH, home carousel — sized to the
+  //                    box so the device blits it 1:1 and dithers only once
+  //   cover_sleep.bin  kSleepCoverW x kSleepCoverH, composed exactly as the
+  //                    panel shows it (letterbox bars included)
+  // They need only the EPUB, read through the cover's own file handle, so they
+  // are written on a thread of their own while the book converts, and removed
+  // again on every path that does not end in a finished book.
+  struct Covers {
+    std::thread worker;
+    std::string files[3];
+    bool keep = false;
+    ~Covers() {
+      if (!worker.joinable())
+        return;
+      worker.join();
+      if (!keep)
+        for (const std::string& f : files)
+          std::remove(f.c_str());
+    }
+  } covers;
+  {
+    const std::string base(output_path);
+    const size_t pos = base.rfind("book.wgb");
+    if (pos != std::string::npos) {
+      const char* names[3] = {"cover_list.bin", "cover_home.bin", "cover_sleep.bin"};
+      for (int i = 0; i < 3; ++i) {
+        covers.files[i] = base;
+        covers.files[i].replace(pos, 8, names[i]);
+      }
+      covers.worker = std::thread([&book, &files = covers.files] {
+        book.write_cover_bin(files[0].c_str(), kListCoverW, kListCoverH);
+        book.write_cover_bin(files[1].c_str(), kHomeCoverW, kHomeCoverH);
+        book.write_sleep_cover_bin(files[2].c_str(), kSleepCoverW, kSleepCoverH);
+      });
+    }
   }
 
   // On ESP32, caller always passes pre-allocated buffers. On desktop (tests etc.)
@@ -328,32 +373,7 @@ bool convert_epub_to_wgb_streaming(Book& book, const char* output_path, const st
   // font, so the device never paginates. See WgbFormat.h.
   ok = ok && paginate_wgb(output_path, units, chapter_starts, fonts, err);
 
-  // Extract the covers alongside the WGB if the EPUB has one, each already at
-  // the size its screen draws it: the device never scales a cover. The device
-  // cannot generate these itself for a converted book — there is no EPUB on the
-  // card — so anything not written here is simply absent.
-  //   cover_list.bin   kListCoverW x kListCoverH, book list rows — read 1:1
-  //   cover_home.bin   kHomeCoverW x kHomeCoverH, home carousel — sized to the
-  //                    box so the device blits it 1:1 and dithers only once
-  //   cover_sleep.bin  kSleepCoverW x kSleepCoverH, composed exactly as the
-  //                    panel shows it (letterbox bars included)
-  if (ok) {
-    const std::string base(output_path);
-    const size_t pos = base.rfind("book.wgb");
-    if (pos != std::string::npos) {
-      const size_t work_sz = work_buf ? (ZipEntryInput::kDecompSize + ZipEntryInput::kDictSize + 1024) : 0;
-      std::string p = base;
-      p.replace(pos, 8, "cover_list.bin");
-      book.write_cover_bin(p.c_str(), kListCoverW, kListCoverH, work_buf, work_sz);
-      p = base;
-      p.replace(pos, 8, "cover_home.bin");
-      book.write_cover_bin(p.c_str(), kHomeCoverW, kHomeCoverH, work_buf, work_sz);
-      p = base;
-      p.replace(pos, 8, "cover_sleep.bin");
-      book.write_sleep_cover_bin(p.c_str(), kSleepCoverW, kSleepCoverH, work_buf, work_sz);
-    }
-  }
-
+  covers.keep = ok;
   return ok;
 }
 

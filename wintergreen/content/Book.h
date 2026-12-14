@@ -51,6 +51,8 @@ class Book {
     return file_;
   }
 
+  // The cover writers touch only the cover's own state and file handle: one
+  // thread may write covers while another streams chapters.
   // Extract and write cover image to cover_path as a 1-bit packed bitmap file.
   // Header: uint16_t width, uint16_t height (LE), then packed row data.
   // max_w/max_h cap the output dimensions (aspect-ratio-preserving).
@@ -69,13 +71,17 @@ class Book {
  private:
   // The cover at one of its sizes. A JPEG cover is entropy-decoded once into
   // cover_plane_ and every size dithers that; anything else decodes per call.
+  // Covers read through cover_file_, a handle of their own, so the converter
+  // can write them on another thread while chapters stream through file_.
   ImageError decode_cover(const ZipEntry& entry, uint16_t max_w, uint16_t max_h, DecodedImage& out,
                           uint8_t* work_buf, size_t work_buf_size, bool scale_to_fill, ToneLut tone_lut,
                           ToneHistogram* tone_hist);
   GrayPlane cover_plane_;
   int cover_plane_state_ = 0;  // 0 not tried, 1 cover_plane_ holds the cover, -1 not a decodable JPEG
 
+  std::string path_;
   StdioZipFile file_;
+  StdioZipFile cover_file_;
   Epub epub_;
 };
 

@@ -12,6 +12,7 @@ namespace wintergreen {
 
 EpubError Book::open(const char* path, uint8_t* work_buf, uint8_t* xml_buf, bool parse_css_ncx) {
   close();  // release previous resources
+  path_ = path;
   if (!file_.open(path))
     return EpubError::ZipError;
 
@@ -38,6 +39,8 @@ EpubError Book::open(const char* path, uint8_t* work_buf, uint8_t* xml_buf, bool
 void Book::close() {
   epub_.close();
   file_.close();
+  cover_file_.close();
+  path_.clear();
   cover_plane_ = GrayPlane{};
   cover_plane_state_ = 0;
 }
@@ -50,15 +53,17 @@ EpubError Book::load_chapter_streaming(size_t index, ParagraphSink sink, void* s
 ImageError Book::decode_cover(const ZipEntry& entry, uint16_t max_w, uint16_t max_h, DecodedImage& out,
                               uint8_t* work_buf, size_t work_buf_size, bool scale_to_fill, ToneLut tone_lut,
                               ToneHistogram* tone_hist) {
+  if (!cover_file_.is_open() && !cover_file_.open(path_.c_str()))
+    return ImageError::ReadError;
   if (cover_plane_state_ == 0) {
     cover_plane_state_ = -1;
     if (guess_format(std::string(entry.name).c_str()) == ImageFormat::Jpeg &&
-        decode_jpeg_gray_plane(file_, entry, cover_plane_, work_buf, work_buf_size) == ImageError::Ok)
+        decode_jpeg_gray_plane(cover_file_, entry, cover_plane_, work_buf, work_buf_size) == ImageError::Ok)
       cover_plane_state_ = 1;
   }
   if (cover_plane_state_ == 1)
     return dither_gray_plane(cover_plane_, max_w, max_h, out, scale_to_fill, tone_lut, tone_hist);
-  return decode_image_from_entry(file_, entry, max_w, max_h, out, work_buf, work_buf_size, scale_to_fill, tone_lut,
+  return decode_image_from_entry(cover_file_, entry, max_w, max_h, out, work_buf, work_buf_size, scale_to_fill, tone_lut,
                                  tone_hist);
 }
 
