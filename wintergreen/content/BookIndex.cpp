@@ -7,7 +7,6 @@
 #include <cctype>
 #include <cstdio>
 #include <cstring>
-#include <queue>
 #include <string>
 #include <vector>
 
@@ -388,17 +387,20 @@ void BookIndex::build_index(const std::string& root_dir) {
   // Templated on the callback rather than taking std::function: type erasure here
   // cost a heap allocation and an indirect call per book, and emitted the lambda
   // body as a separate 1.7 KB symbol.
+  //
+  // Breadth-first over a vector walked by index: the same FIFO order as the
+  // std::queue it replaces, without a deque (its map and first 512 B node are
+  // allocated up front, and it was the last deque in the firmware).
   auto iterate_books = [&](auto&& cb) {
-    std::queue<std::string> q;
-    q.push(root_dir);
-    while (!q.empty()) {
-      std::string current_dir = std::move(q.front());
-      q.pop();
+    std::vector<std::string> q;
+    q.push_back(root_dir);
+    for (size_t qi = 0; qi < q.size(); ++qi) {
+      std::string current_dir = std::move(q[qi]);
 
       // Called for each entry in current_dir; shared dot-skip and .wgb check.
       auto visit = [&](const char* name, bool is_dir, const std::string& fullpath) {
         if (name[0] == '.') return;
-        if (is_dir) { q.push(fullpath); return; }
+        if (is_dir) { q.push_back(fullpath); return; }
         if (has_book_extension(name, std::strlen(name)))
           cb(fullpath);
       };
