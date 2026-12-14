@@ -1,0 +1,47 @@
+cmake_minimum_required(VERSION 3.16)
+project(wintergreen_tests CXX C)
+
+# Host tests, built by tools/tests/run.sh: every unit test, the book test and
+# the sanitized books pipeline (convert_epubs), all under ASan/UBSan at -O1.
+# The core sources come from tools/books' own list (books_core), so each is
+# compiled once for the tests and the bake alike; only the two firmware-only
+# display sources and the index are listed here.
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+# Non-empty, so tools/books does not pick Release (-O3 -DNDEBUG: the tests are
+# asserts). Debug adds -g only; the optimisation level is the one below.
+set(CMAKE_BUILD_TYPE Debug)
+set(SAN -fsanitize=address,undefined -fno-sanitize-recover=undefined)
+add_compile_options(-O1 ${SAN})
+add_link_options(${SAN})
+
+get_filename_component(REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
+set(LIB ${REPO_ROOT}/wintergreen)
+
+add_subdirectory(${REPO_ROOT}/tools/books books EXCLUDE_FROM_ALL)
+
+include_directories(${REPO_ROOT} ${LIB} ${REPO_ROOT}/tools/books ${REPO_ROOT}/third_party/miniz)
+
+# Firmware-only sources the tests draw with.
+add_library(gray STATIC ${LIB}/display/DrawBuffer.cpp ${LIB}/display/GrayPage.cpp)
+add_library(index STATIC ${LIB}/content/BookIndex.cpp ${LIB}/content/CoverPaths.cpp)
+
+function(wg_test name)
+  add_executable(${name} ${CMAKE_CURRENT_SOURCE_DIR}/${name}.cpp)
+  target_link_libraries(${name} PRIVATE ${ARGN})
+endfunction()
+
+wg_test(json_scan_test)
+wg_test(lut_test)
+wg_test(blit_test gray)
+wg_test(blank_para_test books_core)
+wg_test(stretch_lut_test books_core)
+wg_test(font_test books_core)
+wg_test(labels_test books_core)
+wg_test(book_index_test index books_core)
+wg_test(baked_line_test gray books_core)
+wg_test(gray_page_test gray books_core)
+wg_test(paginate_book_test books_core)
+# convert_epubs comes from tools/books (built as a dependency of the target list
+# run.sh asks for).
