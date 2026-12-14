@@ -96,7 +96,7 @@ inline bool receive_file_(const std::string& dest, uint8_t* chunk) {
   uint32_t crc = 0;  // of the bytes as received, before each write (verify_file.h)
   const std::string tmp = dest + ".tmp";
   g_buf->wait_panel_idle();
-  std::remove(tmp.c_str());
+  // "wb" truncates a stale .tmp itself (FA_CREATE_ALWAYS): no remove() first.
   FILE* f = std::fopen(tmp.c_str(), "wb");
   if (!f)
     return false;

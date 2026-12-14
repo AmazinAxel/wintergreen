@@ -358,7 +358,8 @@ inline bool http_get_file_(const std::string& url_path, const std::string& dest)
 
   const std::string tmp = dest + ".tmp";
   panel_idle_();
-  std::remove(tmp.c_str());
+  // "wb" truncates a .tmp left by an interrupted run (FA_CREATE_ALWAYS); a
+  // remove() first only cost another path walk of the card's root directory.
   FILE* f = std::fopen(tmp.c_str(), "wb");
   if (!f) {
     esp_http_client_close(g_http);
