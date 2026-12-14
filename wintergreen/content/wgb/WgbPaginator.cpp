@@ -267,6 +267,35 @@ bool serialize_page(const PageContent& pc, const BitmapFontSet& fset, uint16_t i
   return true;
 }
 
+// Every page's display list of one layout, back to back, in 1 MiB blocks. One
+// growing vector copied (and page-faulted in) the lists written so far at
+// every doubling: ~6% of the time baking War and Peace.
+class ListStore {
+ public:
+  uint64_t size() const {
+    return size_;
+  }
+  void append(const uint8_t* p, size_t n) {
+    if (blocks_.empty() || blocks_.back().size() + n > blocks_.back().capacity()) {
+      blocks_.emplace_back();
+      blocks_.back().reserve(std::max(kBlock, n));
+    }
+    blocks_.back().insert(blocks_.back().end(), p, p + n);
+    size_ += n;
+  }
+  bool write(FILE* out) const {
+    for (const std::vector<uint8_t>& b : blocks_)
+      if (std::fwrite(b.data(), 1, b.size(), out) != b.size())
+        return false;
+    return true;
+  }
+
+ private:
+  static constexpr size_t kBlock = size_t{1} << 20;
+  std::vector<std::vector<uint8_t>> blocks_;
+  uint64_t size_ = 0;
+};
+
 bool copy_range(FILE* in, FILE* out, uint32_t from, uint32_t size) {
   if (std::fseek(in, static_cast<long>(from), SEEK_SET) != 0)
     return false;
@@ -306,7 +335,7 @@ bool paginate_wgb(const char* path, const std::vector<std::vector<uint32_t>>& un
   const HyphenationLang lang = detect_language(reader.metadata().language);
 
   std::vector<WgbPage> pages[kWgbLayouts];
-  std::vector<uint8_t> lists[kWgbLayouts];  // every page's display list, back to back
+  ListStore lists[kWgbLayouts];  // every page's display list, back to back
   std::vector<uint32_t> chapter_pages[kWgbLayouts];
   std::string errs[kWgbLayouts];
 
@@ -360,7 +389,7 @@ bool paginate_wgb(const char* path, const std::vector<std::vector<uint32_t>>& un
           return false;
         pages[l].push_back(WgbPage{offs[pos.paragraph], pos.offset, static_cast<uint16_t>(pos.text_offset),
                                    static_cast<uint32_t>(lists[l].size()), static_cast<uint16_t>(dl.size())});
-        lists[l].insert(lists[l].end(), dl.begin(), dl.end());
+        lists[l].append(dl.data(), dl.size());
         where.push_back({static_cast<uint16_t>(u), pos});
         if (pc.at_chapter_end)
           break;
@@ -481,7 +510,7 @@ bool paginate_wgb(const char* path, const std::vector<std::vector<uint32_t>>& un
     list_base += static_cast<uint32_t>(lists[l].size());
   }
   for (uint8_t l = 0; ok && l < kWgbLayouts; ++l)
-    ok = std::fwrite(lists[l].data(), 1, lists[l].size(), out) == lists[l].size();
+    ok = lists[l].write(out);
   ok = std::fclose(out) == 0 && ok;
   reader.close();
   ok = ok && std::remove(path) == 0 && std::rename(tmp.c_str(), path) == 0;
