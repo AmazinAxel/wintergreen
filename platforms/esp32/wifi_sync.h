@@ -85,6 +85,16 @@ inline volatile bool g_keep_awake = false;
 inline wintergreen::Application* g_app = nullptr;
 inline wintergreen::DrawBuffer* g_buf = nullptr;
 
+// Before every card access from the worker (CLAUDE.md: SD shares SPI2 with the
+// panel). Today the only waveform during a sync is the row's "Syncing" repaint
+// at the start, but the worker cannot know that, and a check of an idle panel
+// is one BUSY read. Waits the waveform only, never touches the UI task's SPI
+// queue (DrawBuffer::wait_panel_idle), as usb_books.h does.
+inline void panel_idle_() {
+  if (g_buf)
+    g_buf->wait_panel_idle();
+}
+
 inline EventGroupHandle_t g_wifi_events = nullptr;
 inline constexpr int kConnectedBit = BIT0;
 
@@ -347,10 +357,7 @@ inline bool http_get_file_(const std::string& url_path, const std::string& dest)
   }
 
   const std::string tmp = dest + ".tmp";
-  // The card shares SPI2 with the panel; a write during a waveform corrupts the
-  // update in flight.
-  if (g_buf)
-    g_buf->wait_panel_idle();
+  panel_idle_();
   std::remove(tmp.c_str());
   FILE* f = std::fopen(tmp.c_str(), "wb");
   if (!f) {
@@ -369,6 +376,7 @@ inline bool http_get_file_(const std::string& url_path, const std::string& dest)
   static constexpr int kMaxResumes = 5;
   DownloadBuf buf;
   if (!buf.open()) {
+    panel_idle_();
     std::fclose(f);
     esp_http_client_close(g_http);
     std::remove(tmp.c_str());
@@ -388,6 +396,7 @@ inline bool http_get_file_(const std::string& url_path, const std::string& dest)
       written += r;
       if (fill == buf.cap) {
         crc = wg_verify::crc_(crc, buf.data, fill);
+        panel_idle_();
         if (std::fwrite(buf.data, 1, fill, f) != fill) {
           ok = false;
           break;
@@ -422,9 +431,11 @@ inline bool http_get_file_(const std::string& url_path, const std::string& dest)
   }
   if (ok && fill) {
     crc = wg_verify::crc_(crc, buf.data, fill);
+    panel_idle_();
     if (std::fwrite(buf.data, 1, fill, f) != fill)
       ok = false;
   }
+  panel_idle_();
   if (std::fclose(f) != 0)
     ok = false;
   esp_http_client_close(g_http);
@@ -442,9 +453,10 @@ inline bool http_get_file_(const std::string& url_path, const std::string& dest)
   // Read back: what is on the card must be what arrived (verify_file.h). A
   // mismatch drops the .tmp; the book is offered again next sync.
   if (ok)
-    ok = wg_verify::file_matches_([] { if (g_buf) g_buf->wait_panel_idle(); }, tmp.c_str(),
+    ok = wg_verify::file_matches_(panel_idle_, tmp.c_str(),
                                   static_cast<uint64_t>(written), crc, buf.data, buf.cap);
 
+  panel_idle_();
   if (!ok) {
     std::remove(tmp.c_str());
     return false;
@@ -486,8 +498,10 @@ inline bool run_sync_() {
   const char* books_dir = wintergreen::kCardRoot;
 
   auto& index = BookIndex::instance();
-  if (index.entries().empty())
+  if (index.entries().empty()) {
+    panel_idle_();
     index.load(g_app->index_path());
+  }
 
   // One pass over the index builds both request fields.
   std::string req = "{\"have\":[";
@@ -536,8 +550,7 @@ inline bool run_sync_() {
   // 1. Download new books.
   for (const std::string& dir : get) {
     const std::string book_dir = std::string(books_dir) + "/" + dir;
-    if (g_buf)
-      g_buf->wait_panel_idle();
+    panel_idle_();
     ::mkdir(book_dir.c_str(), 0777);
 
     const std::string wgb = book_dir + "/book.wgb";
@@ -562,10 +575,13 @@ inline bool run_sync_() {
     // it here means the next sync re-offers it, since the device stops claiming
     // to have it.
     std::string title, author;
+    panel_idle_();
     if (!wintergreen::read_book_meta(wgb, title, author)) {
-      std::remove(wgb.c_str());
-      for (const char* cover : {"cover.bin", "cover_list.bin", "cover_home.bin", "cover_sleep.bin"})
-        std::remove((book_dir + "/" + cover).c_str());
+      for (const char* f : {"book.wgb", "cover.bin", "cover_list.bin", "cover_home.bin", "cover_sleep.bin"}) {
+        panel_idle_();
+        std::remove((book_dir + "/" + f).c_str());
+      }
+      panel_idle_();
       ::rmdir(book_dir.c_str());
       continue;
     }
@@ -577,10 +593,11 @@ inline bool run_sync_() {
   // 2. Remove what the server confirmed it has recorded.
   for (const std::string& dir : del) {
     const std::string book_dir = std::string(books_dir) + "/" + dir;
-    if (g_buf)
-      g_buf->wait_panel_idle();
-    for (const char* f : {"book.wgb", "book.pos", "cover.bin", "cover_list.bin", "cover_home.bin", "cover_sleep.bin"})
+    for (const char* f : {"book.wgb", "book.pos", "cover.bin", "cover_list.bin", "cover_home.bin", "cover_sleep.bin"}) {
+      panel_idle_();
       std::remove((book_dir + "/" + f).c_str());
+    }
+    panel_idle_();
     ::rmdir(book_dir.c_str());
     index.remove_entry(book_dir + "/book.wgb");
     index_changed = true;
@@ -593,6 +610,7 @@ inline bool run_sync_() {
   // remove_entry only set dirty_ — deliberately, so a batch of them costs one
   // index write — so nothing else here would tell the screens anything changed.
   if (index_changed) {
+    panel_idle_();
     index.save(g_app->index_path());
     index.bump_generation();
   }
