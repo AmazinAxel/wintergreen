@@ -80,41 +80,6 @@ struct WordSpan {
 // fill into memory already held.
 static void split_words(const char* text, size_t text_len, std::vector<WordSpan>& spans) {
   spans.clear();
-  // **Count first, then reserve exactly.** text_len / 6 + 8 was an *average*
-  // dressed up as a bound: "~6 bytes per word in English prose". Two things
-  // beat it routinely, and when they do, push_back reallocates while holding
-  // the old block — the realloc spike that throws std::bad_alloc on a heap
-  // shared with a radio (seen as a 5,544-byte request from a 1,340-byte
-  // paragraph, i.e. an estimate of 231 spans that was not enough).
-  //
-  //   - CJK text pushes one span per *character*, so a 3-byte codepoint is a
-  //     span every 3 bytes — twice the assumed density.
-  //   - Latin text full of one- and two-letter words ("I am a", initials,
-  //     punctuation split off as its own run) does the same.
-  //
-  // The pre-pass walks the same string with the same predicates, so the count
-  // cannot disagree with the loop below. It is a second scan of a paragraph
-  // that is already in cache, against a realloc of the whole vector.
-  {
-    size_t n = 0;
-    size_t j = 0;
-    while (j < text_len) {
-      size_t wl;
-      while (j < text_len && (wl = ws_len(text, text_len, j)) > 0)
-        j += wl;
-      if (j >= text_len)
-        break;
-      if (is_cjk_break_char(text, text_len, j)) {
-        j += utf8_char_len(text, text_len, j);
-        ++n;
-        continue;
-      }
-      while (j < text_len && ws_len(text, text_len, j) == 0 && !is_cjk_break_char(text, text_len, j))
-        ++j;
-      ++n;
-    }
-    spans.reserve(n);
-  }
   size_t i = 0;
   while (i < text_len) {
     // Skip whitespace.
@@ -135,10 +100,19 @@ static void split_words(const char* text, size_t text_len, std::vector<WordSpan>
       i += clen;
       continue;
     }
-    // Latin/other word: consume until whitespace or a CJK break char.
+    // Latin/other word: consume until whitespace or a CJK break char. ASCII
+    // first: a byte below 0x80 is whitespace only if is_ws, and never CJK.
     size_t start = i;
-    while (i < text_len && ws_len(text, text_len, i) == 0 && !is_cjk_break_char(text, text_len, i))
+    while (i < text_len) {
+      const uint8_t b = static_cast<uint8_t>(text[i]);
+      if (b < 0x80) {
+        if (is_ws(static_cast<char>(b)))
+          break;
+      } else if (ws_len(text, text_len, i) > 0 || is_cjk_break_char(text, text_len, i)) {
+        break;
+      }
       ++i;
+    }
     // Suppress space if this non-CJK word immediately followed a CJK char
     // (e.g. "東京Tokyo" — no gap between CJK and Latin).
     bool no_spc = !had_space && !spans.empty();
@@ -350,8 +324,8 @@ static std::vector<LayoutLine> layout_para_lines(const IFont& font, const Layout
 
       // Loop handles multi-line hyphenation: each iteration places a chunk or
       // emits a hyphenated prefix and continues with the remaining suffix.
+      uint16_t word_w = font.word_width(word_ptr, word_len, run.style, eff_size_pct);
       while (true) {
-        const uint16_t word_w = font.word_width(word_ptr, word_len, run.style, eff_size_pct);
         uint16_t needed = word_w + (needs_space ? space_width : 0);
 
         if (current.words.empty()) {
@@ -399,6 +373,7 @@ static std::vector<LayoutLine> layout_para_lines(const IFont& font, const Layout
             first_line = false;
             word_ptr += split;
             word_len -= static_cast<uint16_t>(split);
+            word_w = font.word_width(word_ptr, word_len, run.style, eff_size_pct);
             needs_space = false;
             continue;
           }
@@ -498,7 +473,11 @@ static void scale_image(const PageOptions& opts, uint16_t content_width, uint16_
 
 static uint16_t compute_line_height(const IFont& font, const LayoutLine& line, uint16_t pct) {
   uint16_t h = 0;
+  int last_pct = -1;
   for (const auto& w : line.words) {
+    if (w.size_pct == last_pct)
+      continue;
+    last_pct = w.size_pct;
     uint16_t wh = font.y_advance(w.size_pct);
     if (wh > h)
       h = wh;
@@ -515,7 +494,11 @@ static uint16_t compute_line_height(const IFont& font, const LayoutLine& line, u
 
 static uint16_t line_baseline(const IFont& font, const LayoutLine& line) {
   uint16_t bl = 0;
+  int last_pct = -1;
   for (const auto& w : line.words) {
+    if (w.size_pct == last_pct)
+      continue;
+    last_pct = w.size_pct;
     uint16_t b = font.baseline(w.size_pct);
     if (b > bl)
       bl = b;
