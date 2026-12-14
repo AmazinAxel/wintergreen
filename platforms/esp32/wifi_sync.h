@@ -739,9 +739,11 @@ inline bool resolve_server_(std::string& url_out, bool use_cache, bool* from_cac
   if (ipaddr_aton(wintergreen::config::syncServer, &parsed) && IP_IS_V4(&parsed)) {
     addr = ip_2_ip4(&parsed)->addr;
   } else {
-    const uint32_t cached = use_cache ? load_cached_ip_() : 0;
-    if (cached) {
-      addr = cached;
+    // Read once: the same value decides both whether to skip the lookup and
+    // whether its answer needs writing back.
+    const uint32_t stored = load_cached_ip_();
+    if (use_cache && stored) {
+      addr = stored;
       *from_cache = true;
     } else {
       // IPv4 only: lwIP is built without IPv6 here.
@@ -753,7 +755,7 @@ inline bool resolve_server_(std::string& url_out, bool use_cache, bool* from_cac
         return false;
       addr = reinterpret_cast<struct sockaddr_in*>(res->ai_addr)->sin_addr.s_addr;
       freeaddrinfo(res);
-      if (addr != load_cached_ip_())
+      if (addr != stored)
         save_cached_ip_(addr);
     }
   }
