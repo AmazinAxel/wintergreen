@@ -492,10 +492,10 @@ inline std::string url_escape_(const std::string& s) {
 
 // ── The sync itself ────────────────────────────────────────────────────────
 
-inline bool run_sync_() {
+// The request body: every indexed book's folder in have[], the finished ones in
+// done[]. Reads the index off the card if nothing has loaded it yet.
+inline std::string build_request_() {
   using wintergreen::BookIndex;
-
-  const char* books_dir = wintergreen::kCardRoot;
 
   auto& index = BookIndex::instance();
   if (index.entries().empty()) {
@@ -537,15 +537,25 @@ inline bool run_sync_() {
   }
   req += "],";
   req += done_json + "]}";
+  return req;
+}
+
+// The part that needs the network: the POST, then every download. False only
+// when the POST failed (downloads that fail are skipped and re-offered next
+// time). Books the server confirmed finished come back in `del`; they are
+// unlinked by finish_sync_ once the radio is off.
+inline bool run_sync_(const std::string& req, std::vector<std::string>& del, bool& index_changed) {
+  using wintergreen::BookIndex;
+
+  const char* books_dir = wintergreen::kCardRoot;
+  auto& index = BookIndex::instance();
 
   std::string resp;
   if (!http_post_(req, resp))
     return false;
 
   const std::vector<std::string> get = parse_string_array_(resp, find_key_(resp, "get"));
-  const std::vector<std::string> del = parse_string_array_(resp, find_key_(resp, "delete"));
-
-  bool index_changed = false;
+  del = parse_string_array_(resp, find_key_(resp, "delete"));
 
   // 1. Download new books.
   for (const std::string& dir : get) {
@@ -590,7 +600,19 @@ inline bool run_sync_() {
     index_changed = true;
   }
 
-  // 2. Remove what the server confirmed it has recorded.
+  return true;
+}
+
+// Card-only work after a successful POST, run once the radio is down (it needs
+// no network, and the index save may also rebuild the thumbnail pack: card
+// reads and writes that used to keep the radio on).
+inline void finish_sync_(const std::vector<std::string>& del, bool index_changed) {
+  using wintergreen::BookIndex;
+
+  const char* books_dir = wintergreen::kCardRoot;
+  auto& index = BookIndex::instance();
+
+  // Remove what the server confirmed it has recorded.
   for (const std::string& dir : del) {
     const std::string book_dir = std::string(books_dir) + "/" + dir;
     for (const char* f : {"book.wgb", "book.pos", "cover.bin", "cover_list.bin", "cover_home.bin", "cover_sleep.bin"}) {
@@ -614,8 +636,6 @@ inline bool run_sync_() {
     index.save(g_app->index_path());
     index.bump_generation();
   }
-
-  return true;
 }
 
 // ── Worker ─────────────────────────────────────────────────────────────────
@@ -740,7 +760,7 @@ inline bool resolve_server_(std::string& url_out, bool use_cache, bool* from_cac
 }
 
 // One sync against g_base_url, on its own HTTP handle.
-inline bool sync_once_() {
+inline bool sync_once_(const std::string& req, std::vector<std::string>& del, bool& index_changed) {
   esp_http_client_config_t hc = {};
   hc.url = g_base_url.c_str();
   hc.timeout_ms = kHttpTimeoutMs;
@@ -755,7 +775,7 @@ inline bool sync_once_() {
   if (wintergreen::config::kSyncToken[0] != '\0')
     esp_http_client_set_header(g_http, "Authorization",
                                (std::string("Bearer ") + wintergreen::config::kSyncToken).c_str());
-  const bool ok = run_sync_();
+  const bool ok = run_sync_(req, del, index_changed);
   esp_http_client_cleanup(g_http);
   g_http = nullptr;
   return ok;
@@ -769,12 +789,18 @@ inline void sync_task(void*) {
   if (esp_pm_lock_create(ESP_PM_CPU_FREQ_MAX, 0, "sync", &cpu_lock) == ESP_OK)
     esp_pm_lock_acquire(cpu_lock);
 
+  std::vector<std::string> del;
+  bool index_changed = false;
   bool ok = false;
   {
     WifiGuard guard;  // radio down on every path out of this scope
     bool from_cache = false;
     if (bring_up_wifi_(guard) && resolve_server_(g_base_url, true, &from_cache)) {
-      ok = sync_once_();
+      // Built only now, not before the radio: esp_wifi_init() wants ~50 KB of
+      // internal heap and fails quietly short of it (docs/sync.md), and a
+      // large library's request is several KB. Building it is CPU only.
+      const std::string req = build_request_();
+      ok = sync_once_(req, del, index_changed);
       // **A cached address is a hint, not the answer.** It used to be trusted
       // forever, so once the server's DHCP lease moved every sync failed and
       // nothing ever looked the name up again. run_sync_ fails only when the
@@ -782,10 +808,12 @@ inline void sync_task(void*) {
       if (!ok && from_cache) {
         save_cached_ip_(0);
         if (resolve_server_(g_base_url, false, &from_cache))
-          ok = sync_once_();
+          ok = sync_once_(req, del, index_changed);
       }
     }
   }
+  if (ok)
+    finish_sync_(del, index_changed);
 
   if (cpu_lock) {
     esp_pm_lock_release(cpu_lock);
