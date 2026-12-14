@@ -74,19 +74,20 @@ class MainMenu final : public ListMenuScreen {
 
   // Indexed books reference BookIndex's pool for all three strings: a list
   // build used to allocate a std::string path per book, up to MAX_BOOKS of them.
+  // Kept small and trivially copyable (36 B on the C3): with three std::strings
+  // for the hidden books in every entry it was 112 B, and a 250-book list build
+  // held two copies at once (~57 KB) while applying the sort.
   struct BookEntry {
     StringRef path_ref;
     StringRef title_ref;
     StringRef author_ref;
     uint32_t last_open_order = 0;
+    int16_t index_pos = -1;   // position in BookIndex::entries(): its thumbnail pack slot
+    uint16_t hidden_idx = 0;  // hidden only: its book in hidden_
     uint8_t progress_pct = 0;
-    int index_pos = -1;  // position in BookIndex::entries(): its thumbnail pack slot
     // Books under .hidden/ are not in BookIndex — there is no pool to reference,
-    // so they carry their own strings and are read straight from the WGB.
+    // so their strings live in hidden_, read straight from the WGB.
     bool hidden = false;
-    std::string path_own;
-    std::string title_own;
-    std::string author_own;
   };
   std::vector<BookEntry> entries_;
   mutable std::string right_buf_;
@@ -143,7 +144,14 @@ class MainMenu final : public ListMenuScreen {
   // for it, so the card is not walked on every visit to this screen.
   void scan_hidden_();
 
-  std::vector<BookEntry> hidden_;
+  // The books under .hidden/, title order; entries_ points into it while they
+  // are shown.
+  struct HiddenBook {
+    std::string path;
+    std::string title;
+    std::string author;
+  };
+  std::vector<HiddenBook> hidden_;
   bool show_hidden_ = false;
 
   // ── Cover thumbnails ──────────────────────────────────────────────────────

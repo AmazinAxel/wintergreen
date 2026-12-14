@@ -24,8 +24,8 @@ namespace wintergreen {
 //
 // The comparator is a plain function pointer, so there is exactly one copy of
 // the sort in the image no matter how many callers appear. Indices are sorted
-// rather than elements, so BookEntry's four std::strings are never moved during
-// the sort — only once, when the permutation is applied.
+// rather than elements; each element moves once, when the permutation is
+// applied.
 using IndexLess = bool (*)(uint16_t a, uint16_t b, const void* ctx);
 
 static void merge_indices_(uint16_t* idx, uint16_t* tmp, int lo, int mid, int hi, IndexLess less, const void* ctx) {
@@ -45,15 +45,28 @@ static void stable_sort_indices_(uint16_t* idx, int n, IndexLess less, const voi
       merge_indices_(idx, scratch.data(), lo, lo + width, std::min(lo + 2 * width, n), less, ctx);
 }
 
-// Reorder `v` in place to match `idx`. One tiny instantiation per element type;
-// the sort itself above is shared.
+// Reorder `v` in place to match `idx` (v'[i] = v[idx[i]]), following each
+// cycle with one element held aside, so no second copy of the list is ever
+// allocated. Consumes `idx` (left as the identity). One tiny instantiation per
+// element type; the sort itself above is shared.
 template <class T>
-static void apply_permutation_(std::vector<T>& v, const uint16_t* idx) {
-  std::vector<T> out;
-  out.reserve(v.size());
-  for (size_t i = 0; i < v.size(); ++i)
-    out.push_back(std::move(v[idx[i]]));
-  v.swap(out);
+static void apply_permutation_(std::vector<T>& v, uint16_t* idx) {
+  for (size_t i = 0; i < v.size(); ++i) {
+    if (idx[i] == i)
+      continue;
+    T held = std::move(v[i]);
+    size_t j = i;
+    for (;;) {
+      const size_t k = idx[j];
+      idx[j] = static_cast<uint16_t>(j);
+      if (k == i) {
+        v[j] = std::move(held);
+        break;
+      }
+      v[j] = std::move(v[k]);
+      j = k;
+    }
+  }
 }
 
 // Identity permutation, sized to `n`.
@@ -181,7 +194,7 @@ void MainMenu::stop() {
   // coming back means performing the gesture again.
   show_hidden_ = false;
   end_thumbs();
-  { std::vector<BookEntry> tmp; hidden_.swap(tmp); }
+  { std::vector<HiddenBook> tmp; hidden_.swap(tmp); }
   { std::vector<BookEntry> tmp; entries_.swap(tmp); }
   // The shared BookIndex is deliberately NOT cleared. It is ~30 KB against
   // ~200 KB of free heap, and dropping it meant the home screen, the reader's
@@ -252,25 +265,24 @@ void MainMenu::scan_hidden_() {
   }
   bool changed = cached.size() != paths.size();
   for (auto& p : paths) {
-    BookEntry e;
+    HiddenBook e;
     auto hit = std::find_if(cached.begin(), cached.end(), [&](const Cached& c) { return c.path == p; });
     if (hit != cached.end()) {
-      e.title_own = std::move(hit->title);
-      e.author_own = std::move(hit->author);
+      e.title = std::move(hit->title);
+      e.author = std::move(hit->author);
     } else {
       changed = true;
-      if (!read_book_meta(p, e.title_own, e.author_own))
+      if (!read_book_meta(p, e.title, e.author))
         continue;
     }
-    e.path_own = std::move(p);
-    e.hidden = true;
+    e.path = std::move(p);
     hidden_.push_back(std::move(e));
   }
   if (changed) {
     const std::string tmp = cache_path + ".tmp";
     if (FILE* f = std::fopen(tmp.c_str(), "wb")) {
-      for (const BookEntry& e : hidden_)
-        std::fprintf(f, "%s|%s|%s\n", e.path_own.c_str(), e.title_own.c_str(), e.author_own.c_str());
+      for (const HiddenBook& e : hidden_)
+        std::fprintf(f, "%s|%s|%s\n", e.path.c_str(), e.title.c_str(), e.author.c_str());
       if (std::fclose(f) == 0) {
         std::remove(cache_path.c_str());
         std::rename(tmp.c_str(), cache_path.c_str());
@@ -284,8 +296,8 @@ void MainMenu::scan_hidden_() {
     auto idx = iota_indices_(hidden_.size());
     stable_sort_indices_(idx.data(), static_cast<int>(idx.size()),
                          [](uint16_t ai, uint16_t bi, const void* c) {
-                           const auto& v = *static_cast<const std::vector<BookEntry>*>(c);
-                           return ci_less(v[ai].title_own, v[bi].title_own);
+                           const auto& v = *static_cast<const std::vector<HiddenBook>*>(c);
+                           return ci_less(v[ai].title, v[bi].title);
                          },
                          &hidden_);
     apply_permutation_(hidden_, idx.data());
@@ -293,7 +305,7 @@ void MainMenu::scan_hidden_() {
 }
 
 std::string_view MainMenu::path_of_(const BookEntry& e) const {
-  return e.hidden ? std::string_view(e.path_own) : e.path_ref.view(BookIndex::instance().pool());
+  return e.hidden ? std::string_view(hidden_[e.hidden_idx].path) : e.path_ref.view(BookIndex::instance().pool());
 }
 
 int MainMenu::count() const {
@@ -328,7 +340,7 @@ std::string_view MainMenu::get_item_label(int index) const {
   const BookEntry& e = entries_[real];
   // Title only — every book on the card is a converted WGB, so the old trailing
   // middle dot marked every single row and said nothing.
-  return e.hidden ? std::string_view(e.title_own) : e.title_ref.view(pool);
+  return e.hidden ? std::string_view(hidden_[e.hidden_idx].title) : e.title_ref.view(pool);
 }
 
 // Reading percentage, drawn at the bottom right of the row beside the author.
@@ -353,7 +365,7 @@ std::string_view MainMenu::get_item_subtitle(int index) const {
   const BookEntry& e = entries_[real];
   // Views straight into stable storage — copying into a member string cost an
   // allocation per row per draw for any author past the SSO length.
-  return e.hidden ? std::string_view(e.author_own) : e.author_ref.view(BookIndex::instance().pool());
+  return e.hidden ? std::string_view(hidden_[e.hidden_idx].author) : e.author_ref.view(BookIndex::instance().pool());
 }
 
 void MainMenu::populate_list_() {
@@ -367,7 +379,7 @@ void MainMenu::populate_list_() {
   int pos = 0;
   for (const auto& idx : BookIndex::instance().entries()) {
     BookEntry e;
-    e.index_pos = pos++;
+    e.index_pos = static_cast<int16_t>(pos++);
     e.path_ref = idx.path;
     e.title_ref = idx.title;
     e.author_ref = idx.author;
@@ -404,7 +416,11 @@ void MainMenu::populate_list_() {
   // never mixed into the recently-opened group.
   const int n_hidden = show_hidden_ ? static_cast<int>(hidden_.size()) : 0;
   if (n_hidden > 0) {
-    entries_.insert(entries_.begin(), hidden_.begin(), hidden_.end());
+    BookEntry h;
+    h.hidden = true;
+    entries_.insert(entries_.begin(), static_cast<size_t>(n_hidden), h);
+    for (int i = 0; i < n_hidden; ++i)
+      entries_[i].hidden_idx = static_cast<uint16_t>(i);
     split += n_hidden;
   }
 
