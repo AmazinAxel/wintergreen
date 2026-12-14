@@ -12,7 +12,20 @@
         books = pkgs.stdenv.mkDerivation {
           pname = "books";
           version = "0.2.0";
-          src = ./.;
+          # Only what the converter compiles, so an edit to the firmware, docs
+          # or tests elsewhere does not rebuild the package.
+          src = pkgs.lib.fileset.toSource {
+            root = ./.;
+            fileset = pkgs.lib.fileset.unions [
+              ./tools/books
+              ./tools/tests/convert_epubs.cpp # named in tools/books/CMakeLists.txt
+              ./wintergreen/content
+              ./wintergreen/FontManager.h
+              (pkgs.lib.fileset.fileFilter (f: f.hasExt "h") ./wintergreen/display)
+              ./third_party/miniz
+              ./resources/Libron.bin
+            ];
+          };
           nativeBuildInputs = [ pkgs.cmake pkgs.makeWrapper ];
           # tools/books/CMakeLists.txt reaches up to ../.. for the core
           # sources, so configure from that subdirectory rather than the root.
