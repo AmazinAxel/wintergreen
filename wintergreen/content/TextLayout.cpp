@@ -185,9 +185,10 @@ static void align_line(Alignment alignment, uint16_t room, uint16_t line_width, 
 // layout_paragraph() — greedy line-breaking with styled runs
 // ---------------------------------------------------------------------------
 
-static std::vector<LayoutLine> layout_para_lines(const IFont& font, const LayoutOptions& opts,
-                                                 const TextParagraph& para,
-                                                 HyphenationLang hyph_lang = HyphenationLang::None) {
+// Fills `lines` and their `words` (both cleared first, capacity kept).
+static void layout_para_lines(const IFont& font, const LayoutOptions& opts, const TextParagraph& para,
+                              HyphenationLang hyph_lang, std::vector<LayoutLine>& lines,
+                              std::vector<LayoutWord>& words) {
   const uint16_t max_width = opts.width;
   const uint16_t space_width = font.char_width(' ', FontStyle::Regular);
 
@@ -199,11 +200,11 @@ static std::vector<LayoutLine> layout_para_lines(const IFont& font, const Layout
 
   const int16_t indent = para.indent.value_or(0);
 
-  std::vector<LayoutLine> lines;
+  lines.clear();
+  words.clear();
   // Reserve from the paragraph's own size rather than a fixed 12. Growing this
-  // vector is the dominant allocation spike in the layout: a realloc holds the
-  // old and new arrays at once *and* move-constructs every LayoutLine, each of
-  // which owns a heap word vector. Measured on the Odyssey's longest paragraph
+  // vector was the dominant allocation spike in the layout when it ran on the
+  // device (a realloc holds the old and new arrays at once). Measured on the Odyssey's longest paragraph
   // (chapter 2, the verse quotation in the first preface), the doubling chain
   // 12 -> 24 -> 48 -> 96 took the peak to 2.3x the paragraph's final size, and
   // with the BLE clicker resident that peak is what threw std::bad_alloc — an
@@ -242,8 +243,20 @@ static std::vector<LayoutLine> layout_para_lines(const IFont& font, const Layout
       est = kMaxReservedLines;
     lines.reserve(est);
   }
+  // The line being filled: its words, then where it starts and whether it
+  // ends hyphenated. emit() appends it to `lines` and its words to `words`.
+  // One buffer per thread, so a line costs no allocation of its own.
+  thread_local std::vector<LayoutWord> cur;
+  cur.clear();
   LayoutLine current;
-  current.words.reserve(16);
+  auto emit = [&] {
+    current.first_word = static_cast<uint32_t>(words.size());
+    current.word_count = static_cast<uint32_t>(cur.size());
+    words.insert(words.end(), cur.begin(), cur.end());
+    lines.push_back(current);
+    cur.clear();
+    current = LayoutLine{};
+  };
   uint16_t x = opts.first_line_extra_indent + ((indent > 0) ? static_cast<uint16_t>(indent) : 0);
   uint16_t cur_line_width = max_width;
   bool first_line = true, prev_run_ended_space = true;
@@ -252,33 +265,17 @@ static std::vector<LayoutLine> layout_para_lines(const IFont& font, const Layout
   // For Center/End alignment, words start at margin_left (not 0), which would
   // otherwise skew the centering. This helper normalises word x to [0..text_width]
   // before computing room so that align_line produces a symmetric result.
-  // **Lines are not shrunk to fit, and that is deliberate.**
-  //
-  // `current.words` is reserved to 16 while a justified line averages ~8, so a
-  // per-line `shrink_to_fit()` was added to reclaim the slack — it cut the
-  // Odyssey's worst page from 18.6 KB to 13.2 KB resident. It was removed again
-  // because it made the *real* failure worse.
-  //
-  // `shrink_to_fit` reallocates: it allocates the exact size, copies, and frees
-  // the old block. Once per line plus once per paragraph is ~80 extra
-  // allocate/free pairs per page, taking the page from 114 allocations to 197.
-  // Churn of many short-lived blocks of varying size is precisely what fragments
-  // a heap, and fragmentation — not total free bytes — is what aborts this
-  // device: a 1,416-byte request failed with well over 20 KB free.
-  //
-  // Both figures fit the budget, so the trade is 5 KB of headroom against 40% of
-  // the allocation traffic, and the traffic is what actually bites.
-  auto flush_line = [&](uint16_t lw, std::vector<LayoutWord>& words, bool is_last) {
-    if (!words.empty() && (align == Alignment::Center || align == Alignment::End)) {
-      uint16_t x_first = words.front().x;
+  auto flush_line = [&](uint16_t lw, std::vector<LayoutWord>& line, bool is_last) {
+    if (!line.empty() && (align == Alignment::Center || align == Alignment::End)) {
+      uint16_t x_first = line.front().x;
       uint16_t text_w = x > x_first ? x - x_first : 0;
-      for (auto& w : words)
+      for (auto& w : line)
         w.x -= x_first;
       uint16_t room = lw > text_w ? lw - text_w : 0;
-      align_line(align, room, lw, space_width, words, is_last);
+      align_line(align, room, lw, space_width, line, is_last);
     } else {
       uint16_t room = lw > x ? lw - x : 0;
-      align_line(align, room, lw, space_width, words, is_last);
+      align_line(align, room, lw, space_width, line, is_last);
     }
   };
 
@@ -294,7 +291,7 @@ static std::vector<LayoutLine> layout_para_lines(const IFont& font, const Layout
     const uint16_t line_width = (run.margin_right < max_width) ? (max_width - run.margin_right) : max_width;
     cur_line_width = line_width;
 
-    if (current.words.empty() && run.margin_left > 0) {
+    if (cur.empty() && run.margin_left > 0) {
       if (first_line && indent < 0) {
         int16_t combined = static_cast<int16_t>(run.margin_left) + indent;
         x = (combined > 0) ? static_cast<uint16_t>(combined) : 0;
@@ -303,7 +300,7 @@ static std::vector<LayoutLine> layout_para_lines(const IFont& font, const Layout
       }
     }
 
-    if (current.words.empty()) {
+    if (cur.empty()) {
       size_t i = 0, wl;
       while (i < text_len && (wl = ws_len(text, text_len, i)) > 0) {
         x += font.char_width(' ', run.style, eff_size_pct);
@@ -316,7 +313,7 @@ static std::vector<LayoutLine> layout_para_lines(const IFont& font, const Layout
     for (const auto& span : spans) {
       const char* word_ptr = text + span.start;
       uint16_t word_len = span.len;
-      bool needs_space = !current.words.empty();
+      bool needs_space = !cur.empty();
       if (first_word_of_run && !prev_run_ended_space && text_len > 0 && ws_len(text, text_len, 0) == 0)
         needs_space = false;
       if (span.no_space_before)
@@ -329,7 +326,7 @@ static std::vector<LayoutLine> layout_para_lines(const IFont& font, const Layout
       while (true) {
         uint16_t needed = word_w + (needs_space ? space_width : 0);
 
-        if (current.words.empty()) {
+        if (cur.empty()) {
           current.text_offset = para_byte_offset + static_cast<uint32_t>(word_ptr - text);
         }
 
@@ -337,8 +334,8 @@ static std::vector<LayoutLine> layout_para_lines(const IFont& font, const Layout
           // Fits normally.
           if (needs_space)
             x += space_width;
-          current.words.push_back(LayoutWord{word_ptr, word_len, x, run.style, eff_size_pct, run.vertical_align,
-                                             !needs_space && !current.words.empty()});
+          cur.push_back(LayoutWord{word_ptr, word_len, x, run.style, eff_size_pct, run.vertical_align,
+                                             !needs_space && !cur.empty()});
           x += word_w;
           break;
         }
@@ -356,20 +353,16 @@ static std::vector<LayoutLine> layout_para_lines(const IFont& font, const Layout
             const uint16_t hyphen_w = prefix_has_hyphen ? 0 : font.char_width('-', run.style, eff_size_pct);
             if (needs_space)
               x += space_width;
-            current.words.push_back(LayoutWord{word_ptr, static_cast<uint16_t>(split), x, run.style, eff_size_pct,
+            cur.push_back(LayoutWord{word_ptr, static_cast<uint16_t>(split), x, run.style, eff_size_pct,
                                                run.vertical_align, false});
             x += prefix_w;
             if (!prefix_has_hyphen) {
-              current.words.push_back(LayoutWord{"-", 1, x, run.style, eff_size_pct, run.vertical_align, true});
+              cur.push_back(LayoutWord{"-", 1, x, run.style, eff_size_pct, run.vertical_align, true});
               x += hyphen_w;
             }
             current.hyphenated = true;
-            flush_line(line_width, current.words, false);
-            lines.push_back(std::move(current));
-            current.words.clear();
-            current.words.reserve(16);
-            current.hyphenated = false;
-            current.text_offset = 0;
+            flush_line(line_width, cur, false);
+            emit();
             x = run.margin_left;
             first_line = false;
             word_ptr += split;
@@ -379,20 +372,16 @@ static std::vector<LayoutLine> layout_para_lines(const IFont& font, const Layout
             continue;
           }
         }  // end split block
-        if (current.words.empty()) {
+        if (cur.empty()) {
           // No hyphenation and line is empty — force placement to avoid infinite loop.
-          current.words.push_back(
+          cur.push_back(
               LayoutWord{word_ptr, word_len, x, run.style, eff_size_pct, run.vertical_align, false});
           x += word_w;
           break;
         }
         // No hyphenation possible — flush line and retry on the next line.
-        flush_line(line_width, current.words, false);
-        lines.push_back(std::move(current));
-        current.words.clear();
-        current.words.reserve(16);
-        current.hyphenated = false;
-        current.text_offset = 0;
+        flush_line(line_width, cur, false);
+        emit();
         x = run.margin_left;
         first_line = false;
         needs_space = false;
@@ -410,12 +399,8 @@ static std::vector<LayoutLine> layout_para_lines(const IFont& font, const Layout
     }
 
     if (run.breaking) {
-      flush_line(cur_line_width, current.words, true);
-      lines.push_back(std::move(current));
-      current.words.clear();
-      current.words.reserve(16);
-      current.hyphenated = false;
-      current.text_offset = 0;
+      flush_line(cur_line_width, cur, true);
+      emit();
       x = 0;
       first_line = false;
       prev_run_ended_space = true;
@@ -424,18 +409,11 @@ static std::vector<LayoutLine> layout_para_lines(const IFont& font, const Layout
     para_byte_offset += static_cast<uint32_t>(text_len);
   }
 
-  if (!current.words.empty()) {
-    flush_line(cur_line_width, current.words, true);
-    lines.push_back(std::move(current));
+  if (!cur.empty()) {
+    flush_line(cur_line_width, cur, true);
+    emit();
   }
 
-  // **`lines` is not shrunk to fit either.** Same reasoning as flush_line above:
-  // shrink_to_fit reallocates, and the slack it reclaims (128 slots for 116
-  // lines on the Odyssey's largest paragraph, 384 bytes) costs an extra
-  // allocate/copy/free of the whole array — including move-constructing every
-  // heap-owning LayoutLine. Trading allocation churn for a few hundred bytes is
-  // the wrong direction on a heap that fails by fragmenting.
-  return lines;
 }
 
 // ---------------------------------------------------------------------------
@@ -472,10 +450,12 @@ static void scale_image(const PageOptions& opts, uint16_t content_width, uint16_
     x_off = opts.padding_left + (content_width > img_w ? (content_width - img_w) / 2 : 0);
 }
 
-static uint16_t compute_line_height(const IFont& font, const LayoutLine& line, uint16_t pct) {
+static uint16_t compute_line_height(const IFont& font, const LayoutWord* words, const LayoutLine& line,
+                                    uint16_t pct) {
   uint16_t h = 0;
   int last_pct = -1;
-  for (const auto& w : line.words) {
+  for (uint32_t i = 0; i < line.word_count; ++i) {
+    const LayoutWord& w = words[line.first_word + i];
     if (w.size_pct == last_pct)
       continue;
     last_pct = w.size_pct;
@@ -493,10 +473,11 @@ static uint16_t compute_line_height(const IFont& font, const LayoutLine& line, u
   return h;
 }
 
-static uint16_t line_baseline(const IFont& font, const LayoutLine& line) {
+static uint16_t line_baseline(const IFont& font, const LayoutWord* words, const LayoutLine& line) {
   uint16_t bl = 0;
   int last_pct = -1;
-  for (const auto& w : line.words) {
+  for (uint32_t i = 0; i < line.word_count; ++i) {
+    const LayoutWord& w = words[line.first_word + i];
     if (w.size_pct == last_pct)
       continue;
     last_pct = w.size_pct;
@@ -563,7 +544,22 @@ const TextLayout::LaidOutParagraph& TextLayout::get_laid_out_(size_t pi) const {
   const uint16_t cw = opts.width - opts.padding_left - opts.padding_right;
   const auto& para = source_->paragraph(pi);
 
-  slot = LaidOutParagraph{};
+  {
+    // The ring reuses its slots paragraph after paragraph: keep the arrays'
+    // capacity rather than freeing and growing them again every time.
+    std::vector<LayoutLine> lines = std::move(slot.lines);
+    std::vector<LayoutWord> words = std::move(slot.words);
+    std::vector<uint16_t> heights = std::move(slot.line_heights), baselines = std::move(slot.line_baselines);
+    slot = LaidOutParagraph{};
+    lines.clear();
+    words.clear();
+    heights.clear();
+    baselines.clear();
+    slot.lines = std::move(lines);
+    slot.words = std::move(words);
+    slot.line_heights = std::move(heights);
+    slot.line_baselines = std::move(baselines);
+  }
   slot.para_idx = static_cast<uint16_t>(pi);
   slot.type = para.type;
   if (pi == 0 && source_->starts_unit() && para.spacing_before.has_value() && *para.spacing_before > 0)
@@ -605,7 +601,7 @@ const TextLayout::LaidOutParagraph& TextLayout::get_laid_out_(size_t pi) const {
       lo.width = cw;
       if (img.has_image && img.width > 0 && img.height > 0 && !img.promoted)
         lo.first_line_extra_indent = img.width + 4;
-      slot.lines = layout_para_lines(font, lo, para.text, hyphenation_lang_);
+      layout_para_lines(font, lo, para.text, hyphenation_lang_, slot.lines, slot.words);
       // Whitespace-only runs lay out to no lines. block_height is otherwise only
       // set on the text_runs_empty branch above, so set it here too: it is the
       // height collect_text charges for the blank line it yields for this case.
@@ -614,8 +610,8 @@ const TextLayout::LaidOutParagraph& TextLayout::get_laid_out_(size_t pi) const {
       slot.line_heights.resize(slot.lines.size());
       slot.line_baselines.resize(slot.lines.size());
       for (size_t i = 0; i < slot.lines.size(); ++i) {
-        slot.line_heights[i] = compute_line_height(font, slot.lines[i], para.text.line_height_pct);
-        uint16_t bl = line_baseline(font, slot.lines[i]);
+        slot.line_heights[i] = compute_line_height(font, slot.words.data(), slot.lines[i], para.text.line_height_pct);
+        uint16_t bl = line_baseline(font, slot.words.data(), slot.lines[i]);
         // Clamp baseline to the line height so pending_desc = height - baseline never underflows.
         slot.line_baselines[i] = std::min(bl, slot.line_heights[i]);
       }
@@ -736,7 +732,7 @@ static uint16_t build_page_items(PageContent& page, std::vector<TextLayout::Page
       // Same bounds check as the draw loop below: the blank line yielded for a
       // whitespace-only paragraph has no LayoutLine and contributes no words.
       if (item.line_idx < pre_lp->lines.size())
-        total_words += pre_lp->lines[item.line_idx].words.size();
+        total_words += pre_lp->lines[item.line_idx].word_count;
     }
     page.word_pool.reserve(total_words);
   }
@@ -772,11 +768,12 @@ static uint16_t build_page_items(PageContent& page, std::vector<TextLayout::Page
           break;
         const LayoutLine& src = cur_lp_ptr->lines[item.line_idx];
         uint16_t base = static_cast<uint16_t>(page.word_pool.size());
-        page.word_pool.insert(page.word_pool.end(), src.words.begin(), src.words.end());
+        const LayoutWord* src_words = cur_lp_ptr->words.data() + src.first_word;
+        page.word_pool.insert(page.word_pool.end(), src_words, src_words + src.word_count);
         PageLine pl;
         // data_ is tentative — fixed up after the loop in case pool reallocated
         pl.words.data_ = page.word_pool.data() + base;
-        pl.words.size_ = static_cast<uint16_t>(src.words.size());
+        pl.words.size_ = static_cast<uint16_t>(src.word_count);
         pl.hyphenated = src.hyphenated;
         pl.text_offset = src.text_offset;
         PageTextItem ti{item.para_idx, item.line_idx, pl, y, item.height, item.baseline, std::nullopt};
