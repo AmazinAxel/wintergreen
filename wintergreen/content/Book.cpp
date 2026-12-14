@@ -38,11 +38,28 @@ EpubError Book::open(const char* path, uint8_t* work_buf, uint8_t* xml_buf, bool
 void Book::close() {
   epub_.close();
   file_.close();
+  cover_plane_ = GrayPlane{};
+  cover_plane_state_ = 0;
 }
 
 EpubError Book::load_chapter_streaming(size_t index, ParagraphSink sink, void* sink_ctx, uint8_t* work_buf,
                                        uint8_t* xml_buf, IdSink id_sink, void* id_sink_ctx) {
   return epub_.parse_chapter_streaming(file_, index, sink, sink_ctx, work_buf, xml_buf, id_sink, id_sink_ctx);
+}
+
+ImageError Book::decode_cover(const ZipEntry& entry, uint16_t max_w, uint16_t max_h, DecodedImage& out,
+                              uint8_t* work_buf, size_t work_buf_size, bool scale_to_fill, ToneLut tone_lut,
+                              ToneHistogram* tone_hist) {
+  if (cover_plane_state_ == 0) {
+    cover_plane_state_ = -1;
+    if (guess_format(std::string(entry.name).c_str()) == ImageFormat::Jpeg &&
+        decode_jpeg_gray_plane(file_, entry, cover_plane_, work_buf, work_buf_size) == ImageError::Ok)
+      cover_plane_state_ = 1;
+  }
+  if (cover_plane_state_ == 1)
+    return dither_gray_plane(cover_plane_, max_w, max_h, out, scale_to_fill, tone_lut, tone_hist);
+  return decode_image_from_entry(file_, entry, max_w, max_h, out, work_buf, work_buf_size, scale_to_fill, tone_lut,
+                                 tone_hist);
 }
 
 bool Book::write_cover_bin(const char* cover_path, int max_w, int max_h,
@@ -52,7 +69,8 @@ bool Book::write_cover_bin(const char* cover_path, int max_w, int max_h,
     return false;
   DecodedImage img;
   auto& entry = epub_.zip().entry(static_cast<uint16_t>(idx));
-  auto err = decode_image_from_entry(file_, entry, max_w, max_h, img, work_buf, work_buf_size, /*scale_to_fill=*/false);
+  auto err = decode_cover(entry, static_cast<uint16_t>(max_w), static_cast<uint16_t>(max_h), img, work_buf,
+                          work_buf_size, /*scale_to_fill=*/false, /*tone_lut=*/nullptr, /*tone_hist=*/nullptr);
   if (err != ImageError::Ok || img.data.empty())
     return false;
   // Trim all-white rows off the top and bottom. Plenty of covers carry a white
@@ -121,8 +139,8 @@ bool Book::write_cover_bin(const char* cover_path, int max_w, int max_h,
 // dithers in the same pass (see dither_row's x_step). Two decodes: one to
 // measure the trim box, one at dimensions inflated so the trimmed region lands
 // at exactly W x H. The second decode's crop is then a pure copy, no resampling
-// at any point. Decoding twice costs converter time only, and the converter
-// already decodes this cover three times for the three sizes.
+// at any point. A JPEG cover is entropy-decoded once per book (decode_cover's
+// cached gray plane); each "decode" here is a scale + dither of that plane.
 bool Book::write_sleep_cover_bin(const char* cover_path, int W, int H,
                                  uint8_t* work_buf, size_t work_buf_size) {
   const int idx = epub_.cover_zip_idx();
@@ -138,9 +156,8 @@ bool Book::write_sleep_cover_bin(const char* cover_path, int W, int H,
   // taken from this; none of its pixels reach the output.
   DecodedImage probe;
   ToneHistogram hist;
-  if (decode_image_from_entry(file_, entry, static_cast<uint16_t>(W), static_cast<uint16_t>(H), probe,
-                              work_buf, work_buf_size, /*scale_to_fill=*/true, /*tone_lut=*/nullptr,
-                              &hist) != ImageError::Ok)
+  if (decode_cover(entry, static_cast<uint16_t>(W), static_cast<uint16_t>(H), probe, work_buf, work_buf_size,
+                   /*scale_to_fill=*/true, /*tone_lut=*/nullptr, &hist) != ImageError::Ok)
     return false;
 
   // Contrast-stretch low-contrast covers. A cover whose tones all sit in the
@@ -198,8 +215,8 @@ bool Book::write_sleep_cover_bin(const char* cover_path, int W, int H,
     out = std::move(probe.data);
   } else if (keep_w == cw && keep_h == ch) {
     DecodedImage full;
-    if (decode_image_from_entry(file_, entry, static_cast<uint16_t>(W), static_cast<uint16_t>(H), full,
-                                work_buf, work_buf_size, /*scale_to_fill=*/true, tone) != ImageError::Ok)
+    if (decode_cover(entry, static_cast<uint16_t>(W), static_cast<uint16_t>(H), full, work_buf, work_buf_size,
+                     /*scale_to_fill=*/true, tone, /*tone_hist=*/nullptr) != ImageError::Ok)
       return false;
     if (full.data.empty() || full.width != W || full.height != H)
       return false;
@@ -214,8 +231,8 @@ bool Book::write_sleep_cover_bin(const char* cover_path, int W, int H,
       return false;
 
     DecodedImage full;
-    if (decode_image_from_entry(file_, entry, static_cast<uint16_t>(dec_w), static_cast<uint16_t>(dec_h), full,
-                                work_buf, work_buf_size, /*scale_to_fill=*/true, tone) != ImageError::Ok)
+    if (decode_cover(entry, static_cast<uint16_t>(dec_w), static_cast<uint16_t>(dec_h), full, work_buf,
+                     work_buf_size, /*scale_to_fill=*/true, tone, /*tone_hist=*/nullptr) != ImageError::Ok)
       return false;
     if (full.data.empty() || full.width < W || full.height < H)
       return false;

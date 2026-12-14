@@ -56,6 +56,27 @@ struct ToneHistogram {
   uint32_t bins[256] = {};
 };
 
+// A source image's grayscale samples at full resolution, row-major, exactly as
+// the ditherer sees them.
+struct GrayPlane {
+  uint16_t width = 0;
+  uint16_t height = 0;
+  std::vector<uint8_t> data;  // width * height bytes
+};
+
+// Decode a JPEG's luma into a full-resolution plane (work_buf as for
+// decode_jpeg_from_entry). On failure the plane is left empty.
+ImageError decode_jpeg_gray_plane(IZipFile& file, const ZipEntry& entry, GrayPlane& plane, uint8_t* work_buf = nullptr,
+                                  size_t work_buf_size = 0);
+
+// Scale a plane to fit max_w x max_h (same rule and the same nearest-sample +
+// Atkinson pass as the decoders) and dither it to 1 bit. Decoding a JPEG cover
+// once and dithering the plane at each size gives exactly what decoding it
+// once per size gave.
+ImageError dither_gray_plane(const GrayPlane& plane, uint16_t max_w, uint16_t max_h, DecodedImage& out,
+                             bool scale_to_fill = false, ToneLut tone_lut = nullptr,
+                             ToneHistogram* tone_hist = nullptr);
+
 // Decode a JPEG image by streaming directly from a ZIP entry.
 // work_buf must be >= ZipEntryInput::kMinWorkBufSize for deflate entries;
 // if nullptr (or too small), a buffer is heap-allocated internally.

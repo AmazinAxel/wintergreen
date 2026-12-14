@@ -5,8 +5,9 @@
 //
 // Single-pass header parse: markers are read segment-by-segment from a
 // ZipEntryInput without buffering the whole header (avoids the 32KB header
-// buffer used by the Rust reference). Peak heap ≈ 10 KB (JpegState + working
-// buffers).  Output pixels are written directly into DecodedImage::data.
+// buffer used by the Rust reference). The luma is decoded into a
+// full-resolution GrayPlane (host-only code: w*h bytes), then scaled and
+// dithered from it; a cover is decoded once and dithered at every size.
 //
 // Supported: baseline (SOF0), first-scan-only progressive (SOF2).
 // Luminance (Y) channel decoded; Cb/Cr Huffman-decoded but discarded.
@@ -885,38 +886,12 @@ static void dither_row(const uint8_t* row, uint32_t x_step, int out_w, int16_t* 
 // Baseline decode
 // ---------------------------------------------------------------------------
 
-static const char* decode_baseline(const JpegState& st, BitReader& r, uint16_t max_w, uint16_t max_h, DecodedImage& out,
-                                   bool scale_to_fill, ToneLut tone_lut, ToneHistogram* tone_hist) {
+static const char* decode_luma(const JpegState& st, BitReader& r, GrayPlane& plane) {
   int w = st.width, h = st.height;
   if (!w || !h)
     return "jpeg: zero dimensions";
   if (static_cast<uint32_t>(w) * static_cast<uint32_t>(h) > MAX_PIXELS)
     return "jpeg: exceeds pixel limit";
-
-  // Compute output dimensions (aspect-ratio-preserving)
-  int out_w, out_h;
-  if (max_w == 0)
-    max_w = static_cast<uint16_t>(w);
-  if (max_h == 0)
-    max_h = static_cast<uint16_t>(h);
-  if (scale_to_fill) {
-    // Caller already computed correct aspect-ratio-preserving target.
-    out_w = max_w;
-    out_h = max_h;
-  } else if (w <= max_w && h <= max_h) {
-    out_w = w;
-    out_h = h;
-  } else if (static_cast<uint32_t>(w) * max_h > static_cast<uint32_t>(h) * max_w) {
-    out_w = max_w;
-    out_h = std::max(1, static_cast<int>(static_cast<uint32_t>(h) * max_w / w));
-  } else {
-    out_h = max_h;
-    out_w = std::max(1, static_cast<int>(static_cast<uint32_t>(w) * max_h / h));
-  }
-
-  uint32_t x_step = (static_cast<uint32_t>(w) << 16) / static_cast<uint32_t>(out_w);
-  uint32_t y_step = (static_cast<uint32_t>(h) << 16) / static_cast<uint32_t>(out_h);
-  int out_stride = (out_w + 7) / 8;
 
   // Non-interleaved scan (single component): MCU = 1 data unit (8×8 block).
   // Interleaved scan (multiple components): MCU = max_h×max_v blocks.
@@ -927,27 +902,20 @@ static const char* decode_baseline(const JpegState& st, BitReader& r, uint16_t m
   int mcus_y = (h + mcu_h - 1) / mcu_h;
   int row_w = mcus_x * mcu_w;
 
-  // Allocate working buffers on heap to stay off the (small) stack
+  // One MCU row of luma, padded to whole MCUs; its first w columns of its
+  // first (up to) mcu_h rows are copied into the plane.
   auto y_row = std::unique_ptr<uint8_t[]>(new (std::nothrow) uint8_t[row_w * mcu_h]);
   if (!y_row)
     return "jpeg: OOM for y_row";
-
-  out.width = static_cast<uint16_t>(out_w);
-  out.height = static_cast<uint16_t>(out_h);
-  out.data.assign(static_cast<size_t>(out_stride) * static_cast<size_t>(out_h), 0);
-
-  auto err_cur = std::unique_ptr<int16_t[]>(new (std::nothrow) int16_t[out_w + 4]());
-  auto err_nxt = std::unique_ptr<int16_t[]>(new (std::nothrow) int16_t[out_w + 4]());
-  auto err_nxt2 = std::unique_ptr<int16_t[]>(new (std::nothrow) int16_t[out_w + 4]());
-  if (!err_cur || !err_nxt || !err_nxt2)
-    return "jpeg: OOM for dither buffers";
+  plane.width = static_cast<uint16_t>(w);
+  plane.height = static_cast<uint16_t>(h);
+  plane.data.assign(static_cast<size_t>(w) * static_cast<size_t>(h), 0);
 
   int32_t dc_pred[MAX_COMP] = {};
   int32_t block[64];
   uint8_t pix[64];
   uint32_t mcu_cnt = 0;
   uint32_t total_mcus = static_cast<uint32_t>(mcus_x) * static_cast<uint32_t>(mcus_y);
-  int out_y = 0;
 
   for (int mcu_row = 0; mcu_row < mcus_y; ++mcu_row) {
     std::fill(y_row.get(), y_row.get() + row_w * mcu_h, uint8_t(128));
@@ -1001,29 +969,14 @@ static const char* decode_baseline(const JpegState& st, BitReader& r, uint16_t m
       }
     }
 
-    // Dither this MCU row to 1-bit output
     for (int py = 0; py < mcu_h; ++py) {
       int src_y = mcu_row * mcu_h + py;
-      if (src_y >= h || out_y >= out_h)
+      if (src_y >= h)
         break;
-      // Emit all output rows that map to this source row (handles upscaling too).
-      while (out_y < out_h) {
-        int target_src_y = static_cast<int>((static_cast<uint32_t>(out_y) * y_step) >> 16);
-        if (target_src_y != src_y)
-          break;
-        uint8_t* out_row = out.data.data() + out_y * out_stride;
-        dither_row(y_row.get() + py * row_w, x_step, out_w, err_cur.get(), err_nxt.get(), err_nxt2.get(), out_row,
-                   tone_lut, tone_hist);
-        ++out_y;
-        // Rotate three error rows: cur←nxt, nxt←nxt2, nxt2←fresh
-        std::swap(err_cur, err_nxt);
-        std::swap(err_nxt, err_nxt2);
-        std::fill(err_nxt2.get(), err_nxt2.get() + out_w + 4, int16_t(0));
-      }
+      std::memcpy(plane.data.data() + static_cast<size_t>(src_y) * w, y_row.get() + py * row_w,
+                  static_cast<size_t>(w));
     }
   }
-
-  out.height = static_cast<uint16_t>(out_y);
   return nullptr;
 }
 
@@ -1031,9 +984,8 @@ static const char* decode_baseline(const JpegState& st, BitReader& r, uint16_t m
 // Public API
 // ---------------------------------------------------------------------------
 
-ImageError decode_jpeg_from_entry(IZipFile& file, const ZipEntry& entry, uint16_t max_w, uint16_t max_h,
-                                  DecodedImage& out, uint8_t* work_buf, size_t work_buf_size, bool scale_to_fill,
-                                  ToneLut tone_lut, ToneHistogram* tone_hist) {
+ImageError decode_jpeg_gray_plane(IZipFile& file, const ZipEntry& entry, GrayPlane& plane, uint8_t* work_buf,
+                                  size_t work_buf_size) {
   // If no work_buf provided, allocate one here.
   std::unique_ptr<uint8_t[]> owned_work;
   if (!work_buf || work_buf_size < ZipEntryInput::kMinWorkBufSize) {
@@ -1053,22 +1005,81 @@ ImageError decode_jpeg_from_entry(IZipFile& file, const ZipEntry& entry, uint16_
   if (!st)
     return ImageError::ReadError;
 
-  const char* err = parse_jpeg_header(inp, *st);
-  if (err) {
+  if (parse_jpeg_header(inp, *st) || validate_tables(*st))
     return ImageError::InvalidData;
-  }
-  err = validate_tables(*st);
-  if (err) {
-    return ImageError::InvalidData;
-  }
 
   BitReader r(inp);
-  err = decode_baseline(*st, r, max_w, max_h, out, scale_to_fill, tone_lut, tone_hist);
-  if (err) {
+  if (decode_luma(*st, r, plane)) {
+    plane = GrayPlane{};
     return ImageError::InvalidData;
   }
-
   return ImageError::Ok;
+}
+
+ImageError dither_gray_plane(const GrayPlane& plane, uint16_t max_w, uint16_t max_h, DecodedImage& out,
+                             bool scale_to_fill, ToneLut tone_lut, ToneHistogram* tone_hist) {
+  const int w = plane.width, h = plane.height;
+  if (!w || !h || plane.data.size() != static_cast<size_t>(w) * static_cast<size_t>(h))
+    return ImageError::InvalidData;
+
+  // Compute output dimensions (aspect-ratio-preserving)
+  int out_w, out_h;
+  if (max_w == 0)
+    max_w = static_cast<uint16_t>(w);
+  if (max_h == 0)
+    max_h = static_cast<uint16_t>(h);
+  if (scale_to_fill) {
+    // Caller already computed correct aspect-ratio-preserving target.
+    out_w = max_w;
+    out_h = max_h;
+  } else if (w <= max_w && h <= max_h) {
+    out_w = w;
+    out_h = h;
+  } else if (static_cast<uint32_t>(w) * max_h > static_cast<uint32_t>(h) * max_w) {
+    out_w = max_w;
+    out_h = std::max(1, static_cast<int>(static_cast<uint32_t>(h) * max_w / w));
+  } else {
+    out_h = max_h;
+    out_w = std::max(1, static_cast<int>(static_cast<uint32_t>(w) * max_h / h));
+  }
+
+  // Nearest source sample per output pixel, 16.16 fixed point, dithered in
+  // the same pass (see dither_row): the image is scaled from grayscale and
+  // dithered exactly once.
+  uint32_t x_step = (static_cast<uint32_t>(w) << 16) / static_cast<uint32_t>(out_w);
+  uint32_t y_step = (static_cast<uint32_t>(h) << 16) / static_cast<uint32_t>(out_h);
+  size_t out_stride = (static_cast<size_t>(out_w) + 7) / 8;
+
+  out.width = static_cast<uint16_t>(out_w);
+  out.height = static_cast<uint16_t>(out_h);
+  out.data.assign(out_stride * static_cast<size_t>(out_h), 0);
+
+  std::vector<int16_t> err(3 * (static_cast<size_t>(out_w) + 4), 0);
+  int16_t* err_cur = err.data();
+  int16_t* err_nxt = err_cur + out_w + 4;
+  int16_t* err_nxt2 = err_nxt + out_w + 4;
+  for (int out_y = 0; out_y < out_h; ++out_y) {
+    const size_t src_y = (static_cast<uint32_t>(out_y) * y_step) >> 16;
+    dither_row(plane.data.data() + src_y * static_cast<size_t>(w), x_step, out_w, err_cur, err_nxt, err_nxt2,
+               out.data.data() + static_cast<size_t>(out_y) * out_stride, tone_lut, tone_hist);
+    // Rotate three error rows: cur←nxt, nxt←nxt2, nxt2←fresh
+    int16_t* done = err_cur;
+    err_cur = err_nxt;
+    err_nxt = err_nxt2;
+    err_nxt2 = done;
+    std::fill(err_nxt2, err_nxt2 + out_w + 4, int16_t(0));
+  }
+  return ImageError::Ok;
+}
+
+ImageError decode_jpeg_from_entry(IZipFile& file, const ZipEntry& entry, uint16_t max_w, uint16_t max_h,
+                                  DecodedImage& out, uint8_t* work_buf, size_t work_buf_size, bool scale_to_fill,
+                                  ToneLut tone_lut, ToneHistogram* tone_hist) {
+  GrayPlane plane;
+  const ImageError err = decode_jpeg_gray_plane(file, entry, plane, work_buf, work_buf_size);
+  if (err != ImageError::Ok)
+    return err;
+  return dither_gray_plane(plane, max_w, max_h, out, scale_to_fill, tone_lut, tone_hist);
 }
 
 }  // namespace wintergreen

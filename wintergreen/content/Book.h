@@ -67,6 +67,14 @@ class Book {
                              uint8_t* work_buf = nullptr, size_t work_buf_size = 0);
 
  private:
+  // The cover at one of its sizes. A JPEG cover is entropy-decoded once into
+  // cover_plane_ and every size dithers that; anything else decodes per call.
+  ImageError decode_cover(const ZipEntry& entry, uint16_t max_w, uint16_t max_h, DecodedImage& out,
+                          uint8_t* work_buf, size_t work_buf_size, bool scale_to_fill, ToneLut tone_lut,
+                          ToneHistogram* tone_hist);
+  GrayPlane cover_plane_;
+  int cover_plane_state_ = 0;  // 0 not tried, 1 cover_plane_ holds the cover, -1 not a decodable JPEG
+
   StdioZipFile file_;
   Epub epub_;
 };
