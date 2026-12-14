@@ -2,7 +2,7 @@
 
 #include <cstdint>
 #include <cstring>
-#include <deque>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -99,30 +99,27 @@ class ListMenuScreen : public IScreen {
   // is the same size and its cover gets the room. Set by MainMenu.
   int detail_title_lines_ = 1;
 
-  void add_item(const std::string& label, int indent = 0) {
-    owned_strings_.push_back(label);
-    labels_.push_back(std::string_view(owned_strings_.back()));
-    indents_.push_back(indent);
+  // Copies the label into this screen's own arena.
+  void add_item(std::string_view label) {
+    labels_.push_back({nullptr, static_cast<uint32_t>(owned_.size()), static_cast<uint32_t>(label.size())});
+    owned_.append(label.data(), label.size());
   }
   // Zero-copy overload: stores a view into the caller-owned string.
   // The caller must ensure the referenced string outlives this screen.
-  void add_item_view(std::string_view label, int indent = 0) {
-    labels_.push_back(label);
-    indents_.push_back(indent);
+  void add_item_view(std::string_view label) {
+    labels_.push_back({label.data(), 0, static_cast<uint32_t>(label.size())});
   }
   void clear_items() {
     labels_.clear();
-    owned_strings_.clear();
-    indents_.clear();
+    owned_.clear();
     selected_ = 0;
     scroll_offset_ = 0;
   }
   // Free all item storage without touching selected_/scroll_offset_.
   // Call from stop() to release RAM while preserving the cursor position.
   void free_items_storage() {
-    { std::vector<std::string_view> tmp; labels_.swap(tmp); }
-    { std::deque<std::string> tmp; owned_strings_.swap(tmp); }
-    { std::vector<int> tmp; indents_.swap(tmp); }
+    { std::vector<Label> tmp; labels_.swap(tmp); }
+    { std::string tmp; owned_.swap(tmp); }
   }
   int selected() const { return selected_; }
   int scroll_offset() const { return scroll_offset_; }
@@ -151,17 +148,14 @@ class ListMenuScreen : public IScreen {
   virtual int count() const {
     return static_cast<int>(labels_.size());
   }
-  // Nesting depth stored with the item (TOC entries use it); 0 when unset.
-  int get_item_indent(int index) const {
-    return (index >= 0 && index < static_cast<int>(indents_.size())) ? indents_[index] : 0;
-  }
 
   // Label for item at index. Default reads from labels_[]; override to provide
   // labels dynamically without populating the labels_ vector.
   virtual std::string_view get_item_label(int index) const {
-    if (index >= 0 && index < static_cast<int>(labels_.size()))
-      return labels_[index];
-    return {};
+    if (index < 0 || index >= static_cast<int>(labels_.size()))
+      return {};
+    const Label& l = labels_[index];
+    return {l.ext ? l.ext : owned_.data() + l.off, l.len};
   }
 
   // Second line below the item label (the author). Default: none.
@@ -227,9 +221,17 @@ class ListMenuScreen : public IScreen {
   int scroll_shift() const { return scroll_shift_; }
 
  private:
-  std::vector<std::string_view> labels_;
-  std::deque<std::string> owned_strings_;  // backing storage for copied labels
-  std::vector<int> indents_;
+  // An item's label: caller-owned text (add_item_view), or bytes in owned_
+  // (add_item). Offsets, not views, into owned_, so the arena may grow. Was a
+  // std::deque<std::string>, whose libstdc++ constructor allocates its map and
+  // a 512 B node: every list screen held that from boot, even emptied.
+  struct Label {
+    const char* ext;  // null: owned_ + off
+    uint32_t off;
+    uint32_t len;
+  };
+  std::vector<Label> labels_;
+  std::string owned_;
 
   int selected_ = 0;
   int undo_selected_ = -1;  // cursor before the last press move; Button::Undo returns to it
