@@ -14,7 +14,6 @@ EpubError Book::open(const char* path, uint8_t* work_buf, uint8_t* xml_buf, bool
   close();  // release previous resources
   if (!file_.open(path))
     return EpubError::ZipError;
-  file_open_ = true;
 
   // If caller didn't provide buffers (desktop / tests), allocate here.
   // Two separate allocations so heap fragmentation can't block us: the
@@ -36,51 +35,14 @@ EpubError Book::open(const char* path, uint8_t* work_buf, uint8_t* xml_buf, bool
   return epub_.open(file_, work_buf, xml_buf, parse_css_ncx);
 }
 
-bool Book::open_zip_only(const char* path) {
-  close();
-  if (!file_.open(path))
-    return false;
-  file_open_ = true;
-  auto err = epub_.open_zip_only(file_);
-  if (err != EpubError::Ok) {
-    close();
-    return false;
-  }
-  return true;
-}
-
 void Book::close() {
   epub_.close();
   file_.close();
-  file_open_ = false;
 }
 
 EpubError Book::load_chapter_streaming(size_t index, ParagraphSink sink, void* sink_ctx, uint8_t* work_buf,
                                        uint8_t* xml_buf, IdSink id_sink, void* id_sink_ctx) {
   return epub_.parse_chapter_streaming(file_, index, sink, sink_ctx, work_buf, xml_buf, id_sink, id_sink_ctx);
-}
-
-bool Book::read_image_size(uint16_t entry_index, uint16_t& w, uint16_t& h, uint8_t* work_buf, size_t work_size) {
-  if (entry_index >= epub_.zip().entry_count()) {
-    return false;
-  }
-  static constexpr size_t kWorkSize = ZipEntryInput::kDecompSize + ZipEntryInput::kDictSize + 1024;
-  std::unique_ptr<uint8_t[]> owned;
-  if (!work_buf || work_size < kWorkSize) {
-    owned = std::make_unique<uint8_t[]>(kWorkSize);
-    work_buf = owned.get();
-  }
-  ImageSizeStream stream;
-  epub_.zip().extract_streaming(
-      file_, epub_.zip().entry(entry_index),
-      [](const uint8_t* d, size_t n, void* ud) -> bool { return !static_cast<ImageSizeStream*>(ud)->feed(d, n); },
-      &stream, work_buf, kWorkSize);
-  if (!stream.ok()) {
-    return false;
-  }
-  w = stream.width();
-  h = stream.height();
-  return true;
 }
 
 bool Book::write_cover_bin(const char* cover_path, int max_w, int max_h,
@@ -177,8 +139,8 @@ bool Book::write_sleep_cover_bin(const char* cover_path, int W, int H,
   DecodedImage probe;
   ToneHistogram hist;
   if (decode_image_from_entry(file_, entry, static_cast<uint16_t>(W), static_cast<uint16_t>(H), probe,
-                              work_buf, work_buf_size, /*scale_to_fill=*/true, /*sink=*/nullptr,
-                              /*pixel_sink=*/nullptr, /*tone_lut=*/nullptr, &hist) != ImageError::Ok)
+                              work_buf, work_buf_size, /*scale_to_fill=*/true, /*tone_lut=*/nullptr,
+                              &hist) != ImageError::Ok)
     return false;
 
   // Contrast-stretch low-contrast covers. A cover whose tones all sit in the
@@ -237,8 +199,7 @@ bool Book::write_sleep_cover_bin(const char* cover_path, int W, int H,
   } else if (keep_w == cw && keep_h == ch) {
     DecodedImage full;
     if (decode_image_from_entry(file_, entry, static_cast<uint16_t>(W), static_cast<uint16_t>(H), full,
-                                work_buf, work_buf_size, /*scale_to_fill=*/true, /*sink=*/nullptr,
-                                /*pixel_sink=*/nullptr, tone) != ImageError::Ok)
+                                work_buf, work_buf_size, /*scale_to_fill=*/true, tone) != ImageError::Ok)
       return false;
     if (full.data.empty() || full.width != W || full.height != H)
       return false;
@@ -254,8 +215,7 @@ bool Book::write_sleep_cover_bin(const char* cover_path, int W, int H,
 
     DecodedImage full;
     if (decode_image_from_entry(file_, entry, static_cast<uint16_t>(dec_w), static_cast<uint16_t>(dec_h), full,
-                                work_buf, work_buf_size, /*scale_to_fill=*/true, /*sink=*/nullptr,
-                                /*pixel_sink=*/nullptr, tone) != ImageError::Ok)
+                                work_buf, work_buf_size, /*scale_to_fill=*/true, tone) != ImageError::Ok)
       return false;
     if (full.data.empty() || full.width < W || full.height < H)
       return false;

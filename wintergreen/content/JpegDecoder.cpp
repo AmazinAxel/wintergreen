@@ -40,11 +40,8 @@ static constexpr uint8_t M_RST0 = 0xD0;
 static constexpr uint8_t M_RST7 = 0xD7;
 
 static constexpr int MAX_COMP = 4;
-// Sanity limit on source image total pixels.  With the streaming
-// ImageRowSink approach, we never hold the full decoded bitmap — the
-// real memory bottleneck is the y_row buffer (row_w * mcu_h), which
-// has its own OOM check.  Keep this high enough for common ebook
-// covers (up to ~3000×5000 = 15M pixels).
+// Sanity limit on source image total pixels. Keep this high enough for
+// common ebook covers (up to ~3000×5000 = 15M pixels).
 static constexpr uint32_t MAX_PIXELS = 8192u * 8192u;
 
 // ---------------------------------------------------------------------------
@@ -889,8 +886,7 @@ static void dither_row(const uint8_t* row, uint32_t x_step, int out_w, int16_t* 
 // ---------------------------------------------------------------------------
 
 static const char* decode_baseline(const JpegState& st, BitReader& r, uint16_t max_w, uint16_t max_h, DecodedImage& out,
-                                   bool scale_to_fill, ImageRowSink* sink, ToneLut tone_lut = nullptr,
-                                   ToneHistogram* tone_hist = nullptr) {
+                                   bool scale_to_fill, ToneLut tone_lut, ToneHistogram* tone_hist) {
   int w = st.width, h = st.height;
   if (!w || !h)
     return "jpeg: zero dimensions";
@@ -938,11 +934,7 @@ static const char* decode_baseline(const JpegState& st, BitReader& r, uint16_t m
 
   out.width = static_cast<uint16_t>(out_w);
   out.height = static_cast<uint16_t>(out_h);
-  if (!sink) {
-    size_t data_bytes = static_cast<size_t>(out_stride) * static_cast<size_t>(out_h);
-    out.data.resize(data_bytes);
-    std::fill(out.data.begin(), out.data.end(), uint8_t(0));
-  }
+  out.data.assign(static_cast<size_t>(out_stride) * static_cast<size_t>(out_h), 0);
 
   auto err_cur = std::unique_ptr<int16_t[]>(new (std::nothrow) int16_t[out_w + 4]());
   auto err_nxt = std::unique_ptr<int16_t[]>(new (std::nothrow) int16_t[out_w + 4]());
@@ -1019,16 +1011,9 @@ static const char* decode_baseline(const JpegState& st, BitReader& r, uint16_t m
         int target_src_y = static_cast<int>((static_cast<uint32_t>(out_y) * y_step) >> 16);
         if (target_src_y != src_y)
           break;
-        if (sink) {
-          uint8_t temp_row[128];  // byte accumulator writes all bytes; no zero-init needed
-          dither_row(y_row.get() + py * row_w, x_step, out_w, err_cur.get(), err_nxt.get(), err_nxt2.get(), temp_row,
-                     tone_lut, tone_hist);
-          sink->emit_row(sink->ctx, static_cast<uint16_t>(out_y), temp_row, static_cast<uint16_t>(out_w));
-        } else {
-          uint8_t* out_row = out.data.data() + out_y * out_stride;
-          dither_row(y_row.get() + py * row_w, x_step, out_w, err_cur.get(), err_nxt.get(), err_nxt2.get(), out_row,
-                     tone_lut, tone_hist);
-        }
+        uint8_t* out_row = out.data.data() + out_y * out_stride;
+        dither_row(y_row.get() + py * row_w, x_step, out_w, err_cur.get(), err_nxt.get(), err_nxt2.get(), out_row,
+                   tone_lut, tone_hist);
         ++out_y;
         // Rotate three error rows: cur←nxt, nxt←nxt2, nxt2←fresh
         std::swap(err_cur, err_nxt);
@@ -1048,7 +1033,7 @@ static const char* decode_baseline(const JpegState& st, BitReader& r, uint16_t m
 
 ImageError decode_jpeg_from_entry(IZipFile& file, const ZipEntry& entry, uint16_t max_w, uint16_t max_h,
                                   DecodedImage& out, uint8_t* work_buf, size_t work_buf_size, bool scale_to_fill,
-                                  ImageRowSink* sink, ToneLut tone_lut, ToneHistogram* tone_hist) {
+                                  ToneLut tone_lut, ToneHistogram* tone_hist) {
   // If no work_buf provided, allocate one here.
   std::unique_ptr<uint8_t[]> owned_work;
   if (!work_buf || work_buf_size < ZipEntryInput::kMinWorkBufSize) {
@@ -1078,7 +1063,7 @@ ImageError decode_jpeg_from_entry(IZipFile& file, const ZipEntry& entry, uint16_
   }
 
   BitReader r(inp);
-  err = decode_baseline(*st, r, max_w, max_h, out, scale_to_fill, sink, tone_lut, tone_hist);
+  err = decode_baseline(*st, r, max_w, max_h, out, scale_to_fill, tone_lut, tone_hist);
   if (err) {
     return ImageError::InvalidData;
   }

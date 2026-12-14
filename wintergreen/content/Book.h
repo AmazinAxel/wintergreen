@@ -21,35 +21,15 @@ class Book {
     close();
   }
 
-  // Set CSS unit conversion config (call before open()).
-  void set_css_config(const CssConfig& config) {
-    epub_.set_css_config(config);
-  }
-
   // Open an EPUB file. work_buf (~45KB) and xml_buf (~4KB) are forwarded to
   // the EPUB open/parse pipeline. On ESP32 pass DisplayQueue scratch buffers;
   // on desktop/tests pass nullptr to have Book::open allocate them.
   EpubError open(const char* path, uint8_t* work_buf = nullptr, uint8_t* xml_buf = nullptr, bool parse_css_ncx = true);
 
-  // Lightweight open: only parses the ZIP central directory (no OPF/NCX/CSS).
-  // Sufficient for image decode operations that only need zip entry access.
-  // Uses ~15-20KB less RAM than full open().
-  bool open_zip_only(const char* path);
-
   void close(); // release resources
-
-  bool is_open() const {
-    return file_open_;
-  }
 
   const EpubMetadata& metadata() const {
     return epub_.metadata();
-  }
-  const TableOfContents& toc() const {
-    return epub_.toc();
-  }
-  TableOfContents& toc() {
-    return epub_.toc();
   }
 
   size_t chapter_count() const {
@@ -60,16 +40,6 @@ class Book {
   // id_sink (optional): called for each element with id="" in the XHTML source.
   EpubError load_chapter_streaming(size_t index, ParagraphSink sink, void* sink_ctx, uint8_t* work_buf,
                                    uint8_t* xml_buf, IdSink id_sink = nullptr, void* id_sink_ctx = nullptr);
-
-  // Read only the image dimensions (width/height) without decoding.
-  // work_buf/work_size: optional pre-allocated scratch (must be >= ~45 KB, see kWorkSize).
-  // Falls back to heap allocation if not provided.
-  // Returns false if the entry is invalid or the format is unrecognised.
-  bool read_image_size(uint16_t entry_index, uint16_t& w, uint16_t& h, uint8_t* work_buf = nullptr,
-                       size_t work_size = 0);
-
-  // Returns the zip entry index of the cover image, or -1 if not found.
-  int cover_zip_idx() const { return epub_.cover_zip_idx(); }
 
   // Access the underlying EPUB for advanced queries.
   const Epub& epub() const {
@@ -99,7 +69,6 @@ class Book {
  private:
   StdioZipFile file_;
   Epub epub_;
-  bool file_open_ = false;
 };
 
 // Derive the cover.bin path for an epub file (small display thumbnail).
