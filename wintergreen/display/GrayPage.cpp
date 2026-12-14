@@ -27,29 +27,60 @@ typedef uint32_t __attribute__((may_alias)) W32;
 static_assert(kStripBytes % 4 == 0, "strips are whole words");
 constexpr size_t kStripWords = kStripBytes / 4;
 
-// OR source bits [lo, hi) of an MSB-first packed run into `row` at bit bit0 + i.
-// `inv`: the source stores ink as 0 (1-bit images). Callers clip [lo, hi) so
-// every landing bit is inside the row; a byte is only touched when bits land in
-// it, so the bytes either side of a clipped edge are never read or written.
-inline void or_bits_(uint8_t* row, const uint8_t* s, int lo, int hi, int bit0, bool inv) {
-  for (int j = lo >> 3; j <= (hi - 1) >> 3; ++j) {
-    const int a = std::max(lo, 8 * j) - 8 * j;
-    const int b = std::min(hi, 8 * j + 8) - 8 * j;
-    const auto mask = static_cast<uint8_t>((0xFFu >> a) & (0xFFu << (8 - b)));
-    const auto v = static_cast<uint8_t>((inv ? ~s[j] : s[j]) & mask);
-    if (!v)
-      continue;
-    const int start = bit0 + 8 * j;
-    const int d = start >> 3;
-    const int sh = start & 7;
-    const auto h8 = static_cast<uint8_t>(v >> sh);
-    if (h8)
-      row[d] |= h8;
-    if (sh) {
-      const auto l8 = static_cast<uint8_t>(v << (8 - sh));
-      if (l8)
-        row[d + 1] |= l8;
+template <bool Inv>
+inline uint8_t src_(const uint8_t* s, int j) {
+  return Inv ? static_cast<uint8_t>(~s[j]) : s[j];
+}
+
+// OR source bits [lo, hi) of two MSB-first packed runs (the hi and lo planes'
+// sources) into two rows at bit bit0 + i. `Inv`: the source stores ink as 0
+// (1-bit images; one source for both planes). Callers clip [lo, hi) so every
+// landing bit is inside the row. Both planes in one pass, only the first and
+// last source bytes masked, each destination byte written once (the previous
+// source byte's carry joins the next); the bytes either side of the run are
+// only touched when bits land in them, so a clipped edge never reads or writes
+// past the row.
+template <bool Inv>
+inline void or_bits2_(uint8_t* row_h, uint8_t* row_l, const uint8_t* src_h, const uint8_t* src_l, int lo, int hi,
+                      int bit0) {
+  const int j0 = lo >> 3, j1 = (hi - 1) >> 3;
+  const int sh = bit0 & 7;
+  int d = (bit0 >> 3) + j0;  // floor: bit0 may be negative (clipped image)
+  const auto m0 = static_cast<uint8_t>(0xFFu >> (lo & 7));
+  const auto m1 = static_cast<uint8_t>(0xFFu << (7 - ((hi - 1) & 7)));
+  if (j0 == j1) {
+    const auto m = static_cast<uint8_t>(m0 & m1);
+    const unsigned vh = src_<Inv>(src_h, j0) & m, vl = src_<Inv>(src_l, j0) & m;
+    if (static_cast<uint8_t>(m >> sh)) {
+      row_h[d] |= static_cast<uint8_t>(vh >> sh);
+      row_l[d] |= static_cast<uint8_t>(vl >> sh);
     }
+    if (sh && static_cast<uint8_t>(m << (8 - sh))) {
+      row_h[d + 1] |= static_cast<uint8_t>(vh << (8 - sh));
+      row_l[d + 1] |= static_cast<uint8_t>(vl << (8 - sh));
+    }
+    return;
+  }
+  unsigned ph = src_<Inv>(src_h, j0) & m0, pl = src_<Inv>(src_l, j0) & m0;
+  if (static_cast<uint8_t>(m0 >> sh)) {
+    row_h[d] |= static_cast<uint8_t>(ph >> sh);
+    row_l[d] |= static_cast<uint8_t>(pl >> sh);
+  }
+  for (int j = j0 + 1; j < j1; ++j) {
+    const unsigned vh = src_<Inv>(src_h, j), vl = src_<Inv>(src_l, j);
+    ++d;
+    row_h[d] |= static_cast<uint8_t>((ph << (8 - sh)) | (vh >> sh));
+    row_l[d] |= static_cast<uint8_t>((pl << (8 - sh)) | (vl >> sh));
+    ph = vh;
+    pl = vl;
+  }
+  const unsigned vh = src_<Inv>(src_h, j1) & m1, vl = src_<Inv>(src_l, j1) & m1;
+  ++d;
+  row_h[d] |= static_cast<uint8_t>((ph << (8 - sh)) | (vh >> sh));
+  row_l[d] |= static_cast<uint8_t>((pl << (8 - sh)) | (vl >> sh));
+  if (sh && static_cast<uint8_t>(m1 << (8 - sh))) {
+    row_h[d + 1] |= static_cast<uint8_t>(vh << (8 - sh));
+    row_l[d + 1] |= static_cast<uint8_t>(vl << (8 - sh));
   }
 }
 
@@ -114,10 +145,9 @@ void glyph_(const Strip& s, Rotation rot, const GlyphData& g, int gx, int gy) {
     if (r_lo >= r_hi || c_lo >= c_hi)
       return;
     const uint8_t* lo_plane = g.bits + static_cast<size_t>(rb) * h;
-    for (int r = r_lo; r < r_hi; ++r) {
-      or_bits_(s.row(s.hi, gy + r), g.bits + static_cast<size_t>(r) * rb, c_lo, c_hi, gx + kOffX, false);
-      or_bits_(s.row(s.lo, gy + r), lo_plane + static_cast<size_t>(r) * rb, c_lo, c_hi, gx + kOffX, false);
-    }
+    for (int r = r_lo; r < r_hi; ++r)
+      or_bits2_<false>(s.row(s.hi, gy + r), s.row(s.lo, gy + r), g.bits + static_cast<size_t>(r) * rb,
+                       lo_plane + static_cast<size_t>(r) * rb, c_lo, c_hi, gx + kOffX);
     return;
   }
   // Portrait: logical column gx + c is physical row kPhysH - 1 - gx - c, its
@@ -133,8 +163,8 @@ void glyph_(const Strip& s, Rotation rot, const GlyphData& g, int gx, int gy) {
   const uint8_t* lo_cols = g.cols + static_cast<size_t>(cs) * w;
   for (int c = c_lo; c < c_hi; ++c) {
     const int pr = kPhysH - 1 - gx - c;
-    or_bits_(s.row(s.hi, pr), g.cols + static_cast<size_t>(c) * cs, r_lo, r_hi, gy + kOffX, false);
-    or_bits_(s.row(s.lo, pr), lo_cols + static_cast<size_t>(c) * cs, r_lo, r_hi, gy + kOffX, false);
+    or_bits2_<false>(s.row(s.hi, pr), s.row(s.lo, pr), g.cols + static_cast<size_t>(c) * cs,
+                     lo_cols + static_cast<size_t>(c) * cs, r_lo, r_hi, gy + kOffX);
   }
 }
 
@@ -203,8 +233,8 @@ void image_(const Strip& s, Rotation rot, const WgbImage& img, GrayImageSource& 
       return;
     for (int r = r_lo; r < r_hi; ++r) {
       const uint8_t* row = buf + static_cast<size_t>(r - r_lo) * rb;
-      or_bits_(s.row(s.hi, img.y + r - first), row, c_lo, c_hi, img.x + kOffX, true);
-      or_bits_(s.row(s.lo, img.y + r - first), row, c_lo, c_hi, img.x + kOffX, true);
+      or_bits2_<true>(s.row(s.hi, img.y + r - first), s.row(s.lo, img.y + r - first), row, row, c_lo, c_hi,
+                      img.x + kOffX);
     }
     return;
   }
@@ -219,8 +249,7 @@ void image_(const Strip& s, Rotation rot, const WgbImage& img, GrayImageSource& 
   for (int c = c_lo; c < c_hi; ++c) {
     const uint8_t* col = buf + static_cast<size_t>(c - c_lo) * cs;
     const int pr = kPhysH - 1 - img.x - c;
-    or_bits_(s.row(s.hi, pr), col, r_lo, r_hi, bit0, true);
-    or_bits_(s.row(s.lo, pr), col, r_lo, r_hi, bit0, true);
+    or_bits2_<true>(s.row(s.hi, pr), s.row(s.lo, pr), col, col, r_lo, r_hi, bit0);
   }
 }
 
