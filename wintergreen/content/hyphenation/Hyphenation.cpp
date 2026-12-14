@@ -162,16 +162,15 @@ static int trie_hyphenate(const char* word, size_t word_len, size_t leftmin, siz
     }
   }
 
-  // Emit positions where score is odd and within leftmin/rightmin bounds.
+  // Emit positions where score is odd and within leftmin/rightmin bounds. The
+  // count is of positions written, never more than max_positions: callers size
+  // arrays by it.
   int count = 0;
-  for (size_t k = 1; k <= word_len; ++k) {
+  for (size_t k = 1; k <= word_len && count < max_positions; ++k) {
     // Score at augmented position k+1 corresponds to a split after byte k-1 in the word.
     // A split at k means: prefix = word[0..k-1], suffix = word[k..end].
-    if ((scores[k + 1] & 1u) && k >= leftmin && (word_len - k) >= rightmin) {
-      if (count < max_positions)
-        out_positions[count] = k;
-      ++count;
-    }
+    if ((scores[k + 1] & 1u) && k >= leftmin && (word_len - k) >= rightmin)
+      out_positions[count++] = k;
   }
   return count;
 }
@@ -253,8 +252,12 @@ size_t find_hyphen_break(const IFont& font, const char* word_ptr, size_t len, Fo
 
   static constexpr int kMinCharsEachSide = 2;
 
-  size_t positions[32];
-  int n = hyphenate_word(buf, hyph_len, lang, positions, 32);
+  // A position is a byte offset inside the (at most kMaxWordLen-byte) word, so
+  // kMaxWordLen slots hold every one. With 32 slots a long token (a run-on
+  // compound, a URL without breaks) produced more, and the loops below read
+  // and wrote past both arrays.
+  size_t positions[kMaxWordLen];
+  int n = hyphenate_word(buf, hyph_len, lang, positions, static_cast<int>(kMaxWordLen));
   if (n <= 0)
     return 0;
   const uint16_t hyphen_w = font.char_width('-', style, size_pct);
@@ -270,7 +273,7 @@ size_t find_hyphen_break(const IFont& font, const char* word_ptr, size_t len, Fo
   // Pre-compute incremental prefix pixel widths (O(copy_len) total instead of O(N * avg_pos)).
   // width(0..positions[i]) ≈ sum of segment widths. Kerning across segment boundaries is not
   // counted, but the error is at most ±2px which is acceptable for hyphenation decisions.
-  uint16_t prefix_ws[32];
+  uint16_t prefix_ws[kMaxWordLen];
   {
     size_t prev = 0;
     for (int i = 0; i < n; ++i) {
