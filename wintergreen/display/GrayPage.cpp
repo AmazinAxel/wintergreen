@@ -441,11 +441,16 @@ void GrayPage::handoff(IDisplay& d, const uint8_t* new_frame) {
     d.await_strip_slot();
     // RED = the old frame as the OTP waveform reads it (set = white). Gray and
     // unknown pixels take the opposite of the new pixel, so they are driven.
-    const uint8_t* f = new_frame + static_cast<size_t>(r0) * kStride;
-    for (size_t i = 0; i < kStripBytes; ++i) {
-      const auto white = static_cast<uint8_t>(~new_hi_[i] & ~unk[i]);
-      const auto unsure = static_cast<uint8_t>((new_hi_[i] & ~new_lo_[i]) | unk[i]);
-      red[i] = static_cast<uint8_t>(white | (unsure & ~f[i]));
+    const W32* f = reinterpret_cast<const W32*>(new_frame + static_cast<size_t>(r0) * kStride);
+    const W32* nh32 = reinterpret_cast<const W32*>(new_hi_);
+    const W32* nl32 = reinterpret_cast<const W32*>(new_lo_);
+    const W32* u32 = reinterpret_cast<const W32*>(unk);
+    W32* r32 = reinterpret_cast<W32*>(red);
+    for (size_t i = 0; i < kStripWords; ++i) {
+      const uint32_t nh = nh32[i], u = u32[i];
+      const uint32_t white = ~nh & ~u;
+      const uint32_t unsure = (nh & ~nl32[i]) | u;
+      r32[i] = white | (unsure & ~f[i]);
     }
     d.write_window(r0, kStripRows, nullptr, red);
     pair ^= 1;
