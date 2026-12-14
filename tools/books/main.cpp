@@ -514,9 +514,13 @@ bool usb_book(Usb& u, const fs::path& dir) {
                            static_cast<uint8_t>(n >> 24)};
     if (!u.name(p.filename().string()) || !u.put(sz, 4) || u.get() != 'A')
       return false;
-    for (size_t off = 0; off < data.size(); off += kUsbChunk)
-      if (!u.put(data.data() + off, std::min(kUsbChunk, data.size() - off)) || u.get() != 'A')
+    // The last chunk's 'A' comes after the reader reads the whole file back off
+    // the card and checks it ('X' = it did not match): ~1 s per MB, so wait.
+    for (size_t off = 0; off < data.size(); off += kUsbChunk) {
+      const bool last = off + kUsbChunk >= data.size();
+      if (!u.put(data.data() + off, std::min(kUsbChunk, data.size() - off)) || u.get(last ? 300000 : 10000) != 'A')
         return false;
+    }
   }
   return u.get() == 'O';
 }

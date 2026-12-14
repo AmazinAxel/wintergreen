@@ -28,6 +28,7 @@
 #include <cstdint>
 
 #include "ui_wake.h"
+#include "verify_file.h"
 #include "wintergreen/Runtime.h"
 
 namespace wg_sync {
@@ -351,6 +352,7 @@ inline bool http_get_file_(const std::string& url_path, const std::string& dest)
   bool ok = true;
   int resumes = 0;
   int64_t written = 0;  // received; on the card once flushed below
+  uint32_t crc = 0;      // of the bytes received, before each write (verify_file.h)
   int r = 0;
   size_t fill = 0;
   for (;;) {
@@ -360,6 +362,7 @@ inline bool http_get_file_(const std::string& url_path, const std::string& dest)
       fill += static_cast<size_t>(r);
       written += r;
       if (fill == buf.cap) {
+        crc = wg_verify::crc_(crc, buf.data, fill);
         if (std::fwrite(buf.data, 1, fill, f) != fill) {
           ok = false;
           break;
@@ -392,8 +395,11 @@ inline bool http_get_file_(const std::string& url_path, const std::string& dest)
       break;
     }
   }
-  if (ok && fill && std::fwrite(buf.data, 1, fill, f) != fill)
-    ok = false;
+  if (ok && fill) {
+    crc = wg_verify::crc_(crc, buf.data, fill);
+    if (std::fwrite(buf.data, 1, fill, f) != fill)
+      ok = false;
+  }
   if (std::fclose(f) != 0)
     ok = false;
   esp_http_client_close(g_http);
@@ -408,6 +414,11 @@ inline bool http_get_file_(const std::string& url_path, const std::string& dest)
     ok = false;
   if (ok && written == 0)
     ok = false;
+  // Read back: what is on the card must be what arrived (verify_file.h). A
+  // mismatch drops the .tmp; the book is offered again next sync.
+  if (ok)
+    ok = wg_verify::file_matches_([] { if (g_buf) g_buf->wait_panel_idle(); }, tmp.c_str(),
+                                  static_cast<uint64_t>(written), crc, buf.data, buf.cap);
 
   if (!ok) {
     std::remove(tmp.c_str());

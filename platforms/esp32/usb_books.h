@@ -9,6 +9,8 @@
 //   per book:  'B' [u8 len][folder] [u8 file count]
 //     per file:  [u8 len][name] [u32 LE size]           → 'A'
 //                data in kChunk pieces, each            → 'A'
+//                (the last one once read back off the card and
+//                 renamed into place; 'X' = mismatch, file dropped)
 //     after the last file: indexed                      → 'O', unreadable book → 'X'
 //   'E': index saved                                    → 'O'
 //
@@ -40,6 +42,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "ui_wake.h"
+#include "verify_file.h"
 #include "wintergreen/Application.h"
 #include "wintergreen/content/BookIndex.h"
 #include "wintergreen/display/DrawBuffer.h"
@@ -89,6 +92,8 @@ inline bool receive_file_(const std::string& dest, uint8_t* chunk) {
   if (!read_(sz, 4))
     return false;
   uint32_t left = sz[0] | sz[1] << 8 | sz[2] << 16 | static_cast<uint32_t>(sz[3]) << 24;
+  const uint32_t size = left;
+  uint32_t crc = 0;  // of the bytes as received, before each write (verify_file.h)
   const std::string tmp = dest + ".tmp";
   g_buf->wait_panel_idle();
   std::remove(tmp.c_str());
@@ -102,22 +107,31 @@ inline bool receive_file_(const std::string& dest, uint8_t* chunk) {
     ok = read_(chunk, n);
     if (ok) {
       g_buf->wait_panel_idle();
+      crc = wg_verify::crc_(crc, chunk, n);
       ok = std::fwrite(chunk, 1, n, f) == n;
     }
     left -= ok ? n : 0;
-    if (ok)
+    if (ok && left)  // the last chunk is answered once verified and in place
       reply_('A');
   }
   g_buf->wait_panel_idle();
   if (std::fclose(f) != 0)
     ok = false;
-  if (!ok) {
-    std::remove(tmp.c_str());
-    return false;
+  // Read back: what is on the card must be what arrived (verify_file.h). The
+  // last chunk's reply waits for this: 'A' = verified and renamed into
+  // place, 'X' = dropped (the old file stays); either way the host knows.
+  if (ok)
+    ok = wg_verify::file_matches_([] { g_buf->wait_panel_idle(); }, tmp.c_str(), size, crc, chunk, kChunk);
+  if (ok) {
+    // FatFs f_rename does not replace, unlike POSIX: the target must go first.
+    std::remove(dest.c_str());
+    ok = std::rename(tmp.c_str(), dest.c_str()) == 0;
   }
-  // FatFs f_rename does not replace, unlike POSIX: the target must go first.
-  std::remove(dest.c_str());
-  return std::rename(tmp.c_str(), dest.c_str()) == 0;
+  if (!ok)
+    std::remove(tmp.c_str());
+  if (size)
+    reply_(ok ? 'A' : 'X');
+  return ok;
 }
 
 // One 'B' record. False = the session is lost; a book that arrived whole but
