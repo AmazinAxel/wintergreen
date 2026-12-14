@@ -54,11 +54,6 @@ struct HoldRepeat { // button holding
   uint32_t held_ms = 0;
   uint32_t fired = 0; // how many repeats this hold
 
-  // True when the button is not currently held
-  bool idle() const {
-    return held_ms == 0;
-  }
-
   // Advance one frame and return how many repeats to apply now (0 on a tap)
   // May return >1 after a long frame, so a slow render cannot throttle the rate
   int tick(bool down, uint32_t dt_ms) {

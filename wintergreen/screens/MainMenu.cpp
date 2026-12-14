@@ -5,7 +5,6 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
-#include <queue>
 
 #include "../Application.h"
 #include "../content/BookIndex.h"
@@ -221,12 +220,13 @@ void MainMenu::scan_hidden_() {
   if (buf_)
     buf_->wait_panel_idle();  // the card shares SPI2 with the panel
 
+  // Breadth-first, as a FIFO over a vector (a std::queue is a deque: 536 B
+  // allocated up front, and its code).
   std::vector<std::string> paths;
-  std::queue<std::string> q;
-  q.push(std::string(kCardRoot) + "/.hidden");
-  while (!q.empty()) {
-    const std::string dir = std::move(q.front());
-    q.pop();
+  std::vector<std::string> q;
+  q.push_back(std::string(kCardRoot) + "/.hidden");
+  for (size_t qi = 0; qi < q.size(); ++qi) {
+    const std::string dir = std::move(q[qi]);
     DIR* d = opendir(dir.c_str());
     if (!d) continue;
     struct dirent* ent;
@@ -234,7 +234,7 @@ void MainMenu::scan_hidden_() {
       if (ent->d_name[0] == '.') continue;  // only the .hidden root itself is a dot dir
       const std::string full = dir + "/" + ent->d_name;
       if (ent->d_type == DT_DIR)
-        q.push(full);
+        q.push_back(full);
       else if (BookIndex::is_wgb_path(full.c_str()))
         paths.push_back(full);
     }

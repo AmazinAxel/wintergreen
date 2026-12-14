@@ -95,11 +95,6 @@ class Application {
   ReaderScreen* reader() {
     return &reader_;
   }
-  // Returns true when the Reader is the top/active screen. The clicker swaps
-  // its keys while it is.
-  bool is_reader_active() const {
-    return screen_mgr_.top() == &reader_;
-  }
   bool confirm_from_power() const {
     return power_confirm_;
   }
