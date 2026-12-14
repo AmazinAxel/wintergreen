@@ -36,6 +36,29 @@ inline void put_row_(uint8_t* row, const uint8_t* s, int lo, int hi, int n, int 
     const int sh = bit0 & 7;
     uint8_t* d = row + (bit0 >> 3);
     const int last = (n - 1) >> 3;
+    if constexpr (Op != BlitOp::Copy) {
+      // Ink only sets (or clears) bits, so each destination byte takes the
+      // previous source byte's carry and this byte's head in one write. The
+      // byte after the run is touched only when bits land in it, as below.
+      const auto mlast = static_cast<uint8_t>(0xFFu << ((8 - (n & 7)) & 7));
+      auto put = [](uint8_t& t, unsigned v) {
+        if constexpr (Op == BlitOp::InkWhite)
+          t |= static_cast<uint8_t>(v);
+        else
+          t &= static_cast<uint8_t>(~v);
+      };
+      unsigned prev = 0;  // ink bits of the previous source byte
+      for (int j = 0; j < last; ++j) {
+        const unsigned ink = static_cast<uint8_t>(~s[j]);
+        put(d[j], (prev << (8 - sh)) | (ink >> sh));
+        prev = ink;
+      }
+      const unsigned ink = static_cast<uint8_t>(~s[last] & mlast);
+      put(d[last], (prev << (8 - sh)) | (ink >> sh));
+      if (sh && static_cast<uint8_t>(mlast << (8 - sh)))
+        put(d[last + 1], ink << (8 - sh));
+      return;
+    }
     for (int j = 0; j <= last; ++j, ++d) {
       const auto mask = static_cast<uint8_t>(j == last ? 0xFFu << ((8 - (n & 7)) & 7) : 0xFFu);
       apply_<Op>(d[0], static_cast<uint8_t>(s[j] >> sh), static_cast<uint8_t>(mask >> sh));
