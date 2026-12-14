@@ -10,6 +10,12 @@
 
 namespace wintergreen {
 
+// std::isspace in the "C" locale (nothing here calls setlocale), inlined: the
+// libc call cost a PLT jump per text byte.
+static inline bool ascii_space(unsigned char c) {
+  return c == ' ' || (c >= '\t' && c <= '\r');
+}
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
@@ -731,7 +737,7 @@ class BodyParser {
     if (!pending_list_prefix_.empty()) {
       bool has_nonws = false;
       for (size_t i = 0; i < len; ++i) {
-        if (!std::isspace(static_cast<unsigned char>(text[i]))) {
+        if (!ascii_space(static_cast<unsigned char>(text[i]))) {
           has_nonws = true;
           break;
         }
@@ -808,7 +814,7 @@ class BodyParser {
     // If at start of paragraph, trim leading whitespace
     bool no_runs = runs_.empty();
     if (no_runs && current_run_.empty()) {
-      while (tlen > 0 && std::isspace(static_cast<unsigned char>(*t))) {
+      while (tlen > 0 && ascii_space(static_cast<unsigned char>(*t))) {
         ++t;
         --tlen;
       }
@@ -905,7 +911,7 @@ class BodyParser {
       }
 
       // Normal whitespace
-      if (std::isspace(uc)) {
+      if (ascii_space(uc)) {
         in_space = true;
         ++i;
         continue;
@@ -918,7 +924,7 @@ class BodyParser {
         ++i;
         while (i < tlen) {
           unsigned char nc = static_cast<unsigned char>(t[i]);
-          if (nc == '&' || std::isspace(nc) ||
+          if (nc == '&' || ascii_space(nc) ||
               (nc == 0xC2 && i + 1 < tlen && static_cast<unsigned char>(t[i + 1]) == 0xA0) ||
               (nc == 0xEF && i + 2 < tlen && static_cast<unsigned char>(t[i + 1]) == 0xBB &&
                static_cast<unsigned char>(t[i + 2]) == 0xBF))
@@ -1026,7 +1032,7 @@ class BodyParser {
     if (!runs_.empty()) {
       // Trim trailing whitespace from last run
       auto& last = runs_.back();
-      while (!last.text.empty() && std::isspace(static_cast<unsigned char>(last.text.back()))) {
+      while (!last.text.empty() && ascii_space(static_cast<unsigned char>(last.text.back()))) {
         last.text.pop_back();
       }
       TextParagraph tp;
@@ -1211,7 +1217,7 @@ class BodyParser {
   // Ensure a word boundary exists (space separator) without starting a new paragraph.
   // Used for table cells so adjacent <td> content doesn't concatenate.
   void ensure_word_break() {
-    if (!current_run_.empty() && !std::isspace(static_cast<unsigned char>(current_run_.back()))) {
+    if (!current_run_.empty() && !ascii_space(static_cast<unsigned char>(current_run_.back()))) {
       current_run_ += ' ';
     }
     has_trailing_space_ = true;
@@ -1243,9 +1249,9 @@ class BodyParser {
       }
       // If small_caps_ is active, lowercase is a fallback hint we ignore.
     } else if (text_transform_ == TextTransform::Capitalize) {
-      bool after_space = (from == 0) || (from > 0 && std::isspace(static_cast<unsigned char>(s[from - 1])));
+      bool after_space = (from == 0) || (from > 0 && ascii_space(static_cast<unsigned char>(s[from - 1])));
       for (size_t k = from; k < s.size(); ++k) {
-        if (std::isspace(static_cast<unsigned char>(s[k]))) {
+        if (ascii_space(static_cast<unsigned char>(s[k]))) {
           after_space = true;
         } else if (after_space) {
           s[k] = static_cast<char>(std::toupper(static_cast<unsigned char>(s[k])));
@@ -1269,7 +1275,7 @@ class BodyParser {
     } else if (text_transform_ == TextTransform::Capitalize) {
       bool after_space = true;
       for (auto& c : s) {
-        if (std::isspace(static_cast<unsigned char>(c))) {
+        if (ascii_space(static_cast<unsigned char>(c))) {
           after_space = true;
         } else if (after_space) {
           c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
@@ -1829,7 +1835,7 @@ static EpubError parse_xhtml_events(XmlReader& reader, const CssStylesheet* inli
       if (parser.float_depth.has_value() || parser.merge_after_float_) {
         bool all_ws = true;
         for (size_t i = 0; i < ev.content.length; ++i) {
-          if (!std::isspace(static_cast<unsigned char>(ev.content.data[i]))) {
+          if (!ascii_space(static_cast<unsigned char>(ev.content.data[i]))) {
             all_ws = false;
             break;
           }
@@ -1868,7 +1874,7 @@ static EpubError parse_xhtml_events(XmlReader& reader, const CssStylesheet* inli
         const char* rest = d + cp_len;
         bool rest_is_ws = true;
         for (const char* p = rest; p < end; ++p) {
-          if (!std::isspace(static_cast<unsigned char>(*p))) {
+          if (!ascii_space(static_cast<unsigned char>(*p))) {
             rest_is_ws = false;
             break;
           }
