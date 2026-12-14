@@ -82,13 +82,14 @@ int QuickmenuScreen::wrap_(const BitmapFont& f, std::string_view text, int first
     pos = end < text.size() ? end + 1 : end;
   }
 
-  // Anything that did not fit is ellipsised onto the last line.
+  // Anything that did not fit is ellipsised onto the last line: fit_prefix, the
+  // one truncation measure (whole UTF-8 sequences, one pass; equal to
+  // word_width here, the UI fonts have no kerning).
   if (pos < text.size() && n > 0) {
     static const char kEll[] = "...";
     const int avail = (n == 1 ? first_w : rest_w) - static_cast<int>(f.word_width(kEll, 3, FontStyle::Regular));
     Line& last = out[n - 1];
-    while (last.len > 0 && width(last.off, last.off + last.len) > avail)
-      --last.len;
+    last.len = static_cast<uint16_t>(fit_prefix(f, text.data() + last.off, last.len, avail));
     last.ell = true;
   }
   return n;
