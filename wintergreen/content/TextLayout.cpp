@@ -282,9 +282,10 @@ static std::vector<LayoutLine> layout_para_lines(const IFont& font, const Layout
     }
   };
 
-  // One buffer for every run in this paragraph — see split_words. Declared here
-  // rather than inside the loop so its capacity survives from run to run.
-  std::vector<WordSpan> spans;
+  // One buffer for every run of every paragraph this thread lays out — see
+  // split_words — so its capacity survives from run to run and paragraph to
+  // paragraph. Nothing below re-enters this function while it is in use.
+  thread_local std::vector<WordSpan> spans;
 
   for (const auto& run : para.runs) {
     uint8_t eff_size_pct = run.size_pct;
