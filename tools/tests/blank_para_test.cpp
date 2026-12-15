@@ -179,6 +179,49 @@ int main() {
     assert(has_text && "text after a blank paragraph must still render");
   }
 
+  // --- A token with more than 32 hyphenation points. ---
+  // find_hyphen_break held positions in 32 slots and walked as many as Liang
+  // found, so a long run-on token read and wrote past its stack arrays (ASan:
+  // stack-buffer-overflow). Breaking it must stay in bounds and still pick a
+  // Liang point that fits.
+  {
+    std::string w;
+    while (w.size() < 120)
+      w += "antidisestablishmentarianism";
+    w.resize(120);
+    size_t pts[128];
+    const int n = hyphenate_word(w.c_str(), w.size(), HyphenationLang::English, pts, 128);
+    assert(n > 32 && "the token must exceed the old 32-slot buffer");
+    bool has_hyphen = true;
+    const uint16_t avail = 500;
+    const size_t split =
+        find_hyphen_break(font, w.c_str(), w.size(), FontStyle::Regular, 100, HyphenationLang::English, avail, has_hyphen);
+    assert(split > 0 && !has_hyphen && "a long token breaks at a Liang point");
+    assert(font.word_width(w.c_str(), split, FontStyle::Regular) + font.char_width('-', FontStyle::Regular) <= avail);
+    bool listed = false;
+    for (int i = 0; i < n; ++i)
+      listed |= pts[i] == split;
+    assert(listed && "the break is one of Liang's points");
+    // And a paragraph of such tokens still paginates to its end.
+    VecSource longw;
+    longw.paras.push_back(text_para(w + " " + w + " " + w));
+    TextLayout t;
+    t.set_source(longw);
+    t.set_font(font);
+    t.set_options(page_opts());
+    t.set_hyphenation_lang(HyphenationLang::English);
+    PagePosition p{0, 0, 0};
+    for (int g = 0;; ++g) {
+      assert(g < 100 && "long-token pagination did not terminate");
+      t.set_position(p);
+      PageContent pc = t.layout();
+      assert(!(pc.end == p));
+      if (pc.at_chapter_end)
+        break;
+      p = pc.end;
+    }
+  }
+
   std::printf("ok: %zu pages, blank paragraphs paginate\n", starts.size());
   return 0;
 }

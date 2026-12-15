@@ -2,6 +2,9 @@
 
 #include <cstdint>
 #include <cstring>
+#include <string>
+#include <unordered_map>
+#include <vector>
 
 #include "Liang/hyph-en.trie.h"
 #include "Liang/liang_hyphenation_patterns.h"
@@ -162,16 +165,15 @@ static int trie_hyphenate(const char* word, size_t word_len, size_t leftmin, siz
     }
   }
 
-  // Emit positions where score is odd and within leftmin/rightmin bounds.
+  // Emit positions where score is odd and within leftmin/rightmin bounds. The
+  // count is of positions written, never more than max_positions: callers size
+  // arrays by it.
   int count = 0;
-  for (size_t k = 1; k <= word_len; ++k) {
+  for (size_t k = 1; k <= word_len && count < max_positions; ++k) {
     // Score at augmented position k+1 corresponds to a split after byte k-1 in the word.
     // A split at k means: prefix = word[0..k-1], suffix = word[k..end].
-    if ((scores[k + 1] & 1u) && k >= leftmin && (word_len - k) >= rightmin) {
-      if (count < max_positions)
-        out_positions[count] = k;
-      ++count;
-    }
+    if ((scores[k + 1] & 1u) && k >= leftmin && (word_len - k) >= rightmin)
+      out_positions[count++] = k;
   }
   return count;
 }
@@ -193,6 +195,99 @@ int hyphenate_word(const char* word, size_t /*len*/, HyphenationLang lang, size_
   }
   return trie_hyphenate(word, std::strlen(word), 2, 2, out_positions, max_positions, *trie);
 }
+
+namespace {
+
+// Word -> its Liang break positions. Most words fit a slot of their own (one
+// cache line: hash, word and positions together), so a lookup is one memory
+// access; std::unordered_map took three dependent ones (bucket, node before,
+// node), and its lookups showed as ~3% of a bake by a sampling profile. Longer
+// words, or words with many breaks, go to a plain map.
+class HyphenMemo {
+ public:
+  HyphenMemo() : slots_(1u << 12) {}
+
+  // [count, positions...], or nullptr when the word was never added.
+  const uint8_t* find(const char* w, size_t len) const {
+    if (len > kKey) {
+      auto it = long_.find(std::string(w, len));
+      return it == long_.end() ? nullptr : reinterpret_cast<const uint8_t*>(it->second.data());
+    }
+    const uint64_t h = hash_(w, len);
+    const size_t mask = slots_.size() - 1;
+    for (size_t i = h & mask;; i = (i + 1) & mask) {
+      const Slot& s = slots_[i];
+      if (s.hash == 0)
+        return nullptr;
+      if (s.hash == h && s.len == len && std::memcmp(s.key, w, len) == 0)
+        return s.positions;
+    }
+  }
+
+  void add(const char* w, size_t len, const size_t* positions, int n) {
+    if (len > kKey || n + 1 > static_cast<int>(sizeof(Slot::positions))) {
+      std::string v(static_cast<size_t>(n) + 1, '\0');
+      v[0] = static_cast<char>(n);
+      for (int i = 0; i < n; ++i)
+        v[1 + i] = static_cast<char>(positions[i]);
+      long_[std::string(w, len)] = std::move(v);
+      return;
+    }
+    if (2 * (used_ + 1) > slots_.size())
+      grow_();
+    ++used_;
+    const uint64_t h = hash_(w, len);
+    const size_t mask = slots_.size() - 1;
+    size_t i = h & mask;
+    while (slots_[i].hash != 0)
+      i = (i + 1) & mask;
+    Slot& s = slots_[i];
+    s.hash = h;
+    s.len = static_cast<uint8_t>(len);
+    std::memcpy(s.key, w, len);
+    s.positions[0] = static_cast<uint8_t>(n);
+    for (int k = 0; k < n; ++k)
+      s.positions[1 + k] = static_cast<uint8_t>(positions[k]);
+  }
+
+ private:
+  static constexpr size_t kKey = 30;
+  struct Slot {
+    uint64_t hash = 0;  // 0: empty
+    uint8_t len = 0;
+    char key[kKey];
+    uint8_t positions[25];  // count, then positions (each < kMaxWordLen)
+  };
+  static_assert(sizeof(Slot) == 64, "one cache line a slot");
+
+  static uint64_t hash_(const char* w, size_t len) {
+    uint64_t h = 0xcbf29ce484222325ull;  // FNV-1a
+    for (size_t i = 0; i < len; ++i)
+      h = (h ^ static_cast<uint8_t>(w[i])) * 0x100000001b3ull;
+    h ^= h >> 29;
+    return h ? h : 1;
+  }
+
+  void grow_() {
+    std::vector<Slot> old(slots_.size() * 2);
+    old.swap(slots_);
+    const size_t mask = slots_.size() - 1;
+    for (const Slot& s : old) {
+      if (s.hash == 0)
+        continue;
+      size_t i = s.hash & mask;
+      while (slots_[i].hash != 0)
+        i = (i + 1) & mask;
+      slots_[i] = s;
+    }
+  }
+
+  std::vector<Slot> slots_;
+  size_t used_ = 0;
+  std::unordered_map<std::string, std::string> long_;
+};
+
+}  // namespace
 
 size_t find_hyphen_break(const IFont& font, const char* word_ptr, size_t len, FontStyle style, uint8_t size_pct,
                          HyphenationLang lang, uint16_t avail, bool& out_prefix_has_hyphen) {
@@ -253,8 +348,30 @@ size_t find_hyphen_break(const IFont& font, const char* word_ptr, size_t len, Fo
 
   static constexpr int kMinCharsEachSide = 2;
 
-  size_t positions[32];
-  int n = hyphenate_word(buf, hyph_len, lang, positions, 32);
+  // A position is a byte offset inside the (at most kMaxWordLen-byte) word, so
+  // kMaxWordLen slots hold every one. With 32 slots a long token (a run-on
+  // compound, a URL without breaks) produced more, and the loops below read
+  // and wrote past both arrays.
+  size_t positions[kMaxWordLen];
+  int n;
+  {
+    // Liang depends on the word alone, and a bake hyphenates the same words
+    // over and over (four layouts, every re-wrap). Memoised per thread (the
+    // paginator runs one layout per thread). Only English has patterns (key
+    // by language too if another is added).
+    thread_local HyphenMemo memo;
+    const uint8_t* m = memo.find(buf, hyph_len);
+    if (m) {
+      n = m[0];
+      for (int i = 0; i < n; ++i)
+        positions[i] = m[1 + i];
+    } else {
+      n = hyphenate_word(buf, hyph_len, lang, positions, static_cast<int>(kMaxWordLen));
+      if (n < 0)
+        n = 0;
+      memo.add(buf, hyph_len, positions, n);
+    }
+  }
   if (n <= 0)
     return 0;
   const uint16_t hyphen_w = font.char_width('-', style, size_pct);
@@ -270,7 +387,7 @@ size_t find_hyphen_break(const IFont& font, const char* word_ptr, size_t len, Fo
   // Pre-compute incremental prefix pixel widths (O(copy_len) total instead of O(N * avg_pos)).
   // width(0..positions[i]) ≈ sum of segment widths. Kerning across segment boundaries is not
   // counted, but the error is at most ±2px which is acceptable for hyphenation decisions.
-  uint16_t prefix_ws[32];
+  uint16_t prefix_ws[kMaxWordLen];
   {
     size_t prev = 0;
     for (int i = 0; i < n; ++i) {
