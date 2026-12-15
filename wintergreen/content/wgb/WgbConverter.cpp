@@ -1,6 +1,11 @@
 #include "WgbConverter.h"
 
+#include <algorithm>
+#include <atomic>
+#include <cstdio>
 #include <cstring>
+#include <string>
+#include <thread>
 
 #include "../../display/DrawBuffer.h"
 #include "../Book.h"
@@ -152,6 +157,48 @@ bool convert_epub_to_wgb_streaming(Book& book, const char* output_path, const st
     return false;
   }
 
+  // Extract the covers alongside the WGB if the EPUB has one, each already at
+  // the size its screen draws it: the device never scales a cover. The device
+  // cannot generate these itself for a converted book — there is no EPUB on the
+  // card — so anything not written here is simply absent.
+  //   cover_list.bin   kListCoverW x kListCoverH, book list rows — read 1:1
+  //   cover_home.bin   kHomeCoverW x kHomeCoverH, home carousel — sized to the
+  //                    box so the device blits it 1:1 and dithers only once
+  //   cover_sleep.bin  kSleepCoverW x kSleepCoverH, composed exactly as the
+  //                    panel shows it (letterbox bars included)
+  // They need only the EPUB, read through the cover's own file handle, so they
+  // are written on a thread of their own while the book converts, and removed
+  // again on every path that does not end in a finished book.
+  struct Covers {
+    std::thread worker;
+    std::string files[3];
+    bool keep = false;
+    ~Covers() {
+      if (!worker.joinable())
+        return;
+      worker.join();
+      if (!keep)
+        for (const std::string& f : files)
+          std::remove(f.c_str());
+    }
+  } covers;
+  {
+    const std::string base(output_path);
+    const size_t pos = base.rfind("book.wgb");
+    if (pos != std::string::npos) {
+      const char* names[3] = {"cover_list.bin", "cover_home.bin", "cover_sleep.bin"};
+      for (int i = 0; i < 3; ++i) {
+        covers.files[i] = base;
+        covers.files[i].replace(pos, 8, names[i]);
+      }
+      covers.worker = std::thread([&book, &files = covers.files] {
+        book.write_cover_bin(files[0].c_str(), kListCoverW, kListCoverH);
+        book.write_cover_bin(files[1].c_str(), kHomeCoverW, kHomeCoverH);
+        book.write_sleep_cover_bin(files[2].c_str(), kSleepCoverW, kSleepCoverH);
+      });
+    }
+  }
+
   // On ESP32, caller always passes pre-allocated buffers. On desktop (tests etc.)
   // allocate here so the leaf parse_chapter_streaming never has to.
   static constexpr size_t kWorkBufSize = ZipEntryInput::kDecompSize + ZipEntryInput::kDictSize + 2048;
@@ -297,23 +344,62 @@ bool convert_epub_to_wgb_streaming(Book& book, const char* output_path, const st
   // 160 MHz core the first time a figure appeared; and wrote the result back to
   // the SD card so it would not have to do it twice. None of that exists now, and
   // a book is roughly 70% smaller because the source images were most of it.
+  //
+  // The images decode independently, so they decode in parallel, each worker
+  // reading the EPUB through a file handle of its own; the bitmaps then go to
+  // the writer in image-table order. An entry behind several image refs is
+  // decoded once.
   {
-    for (const auto& m : image_map) {
-      if (writer.image_has_data(m.wgb_idx))
-        continue;  // the same EPUB entry can back several image refs
-      if (m.zip_key >= zip.entry_count())
-        continue;
+    struct Job {
+      uint16_t zip_key;
+      std::vector<uint16_t> wgb_idx;
       DecodedImage img;
-      const ZipEntry& e = zip.entry(m.zip_key);
-      const ImageError err = decode_image_from_entry(book.file(), e, kWgbImageBoxW, kWgbImageBoxH, img, work_buf,
-                                                     work_buf ? (ZipEntryInput::kDecompSize + ZipEntryInput::kDictSize + 1024) : 0,
-                                                     /*scale_to_fill=*/false);
-      if (err != ImageError::Ok || img.data.empty() || img.width == 0 || img.height == 0)
+      bool ok = false;
+    };
+    std::vector<Job> jobs;
+    for (const auto& m : image_map) {
+      if (writer.image_has_data(m.wgb_idx) || m.zip_key >= zip.entry_count())
+        continue;
+      auto same = std::find_if(jobs.begin(), jobs.end(), [&](const Job& j) { return j.zip_key == m.zip_key; });
+      if (same != jobs.end())
+        same->wgb_idx.push_back(m.wgb_idx);
+      else
+        jobs.push_back({m.zip_key, {m.wgb_idx}, {}, false});
+    }
+    std::atomic<size_t> next_job{0};
+    auto decode_jobs = [&] {
+      StdioZipFile file;
+      if (!file.open(book.path().c_str()))
+        return;
+      static constexpr size_t kImageWorkBufSize = ZipEntryInput::kDecompSize + ZipEntryInput::kDictSize + 1024;
+      std::vector<uint8_t> buf(kImageWorkBufSize);
+      for (size_t i; (i = next_job.fetch_add(1)) < jobs.size();) {
+        Job& j = jobs[i];
+        j.ok = decode_image_from_entry(file, zip.entry(j.zip_key), kWgbImageBoxW, kWgbImageBoxH, j.img, buf.data(),
+                                       buf.size(), /*scale_to_fill=*/false) == ImageError::Ok &&
+               !j.img.data.empty() && j.img.width != 0 && j.img.height != 0;
+      }
+    };
+    const size_t workers =
+        std::min<size_t>(jobs.size(), std::max(1u, std::thread::hardware_concurrency()));
+    std::vector<std::thread> pool;
+    for (size_t w = 1; w < workers; ++w)
+      pool.emplace_back(decode_jobs);
+    if (workers > 0)
+      decode_jobs();
+    for (std::thread& t : pool)
+      t.join();
+
+    for (Job& j : jobs) {
+      if (!j.ok)
         continue;  // leave data_size 0; the reader draws blank space for that image
       // The stored size is the drawn size: layout reads these dimensions back out
       // of the image table and scale_image() never enlarges.
-      writer.update_image_size(m.wgb_idx, img.width, img.height);
-      writer.set_image_data(m.wgb_idx, std::move(img.data));
+      for (size_t k = 0; k < j.wgb_idx.size(); ++k) {
+        writer.update_image_size(j.wgb_idx[k], j.img.width, j.img.height);
+        writer.set_image_data(j.wgb_idx[k], k + 1 < j.wgb_idx.size() ? std::vector<uint8_t>(j.img.data)
+                                                                     : std::move(j.img.data));
+      }
     }
   }
 
@@ -328,32 +414,7 @@ bool convert_epub_to_wgb_streaming(Book& book, const char* output_path, const st
   // font, so the device never paginates. See WgbFormat.h.
   ok = ok && paginate_wgb(output_path, units, chapter_starts, fonts, err);
 
-  // Extract the covers alongside the WGB if the EPUB has one, each already at
-  // the size its screen draws it: the device never scales a cover. The device
-  // cannot generate these itself for a converted book — there is no EPUB on the
-  // card — so anything not written here is simply absent.
-  //   cover_list.bin   kListCoverW x kListCoverH, book list rows — read 1:1
-  //   cover_home.bin   kHomeCoverW x kHomeCoverH, home carousel — sized to the
-  //                    box so the device blits it 1:1 and dithers only once
-  //   cover_sleep.bin  kSleepCoverW x kSleepCoverH, composed exactly as the
-  //                    panel shows it (letterbox bars included)
-  if (ok) {
-    const std::string base(output_path);
-    const size_t pos = base.rfind("book.wgb");
-    if (pos != std::string::npos) {
-      const size_t work_sz = work_buf ? (ZipEntryInput::kDecompSize + ZipEntryInput::kDictSize + 1024) : 0;
-      std::string p = base;
-      p.replace(pos, 8, "cover_list.bin");
-      book.write_cover_bin(p.c_str(), kListCoverW, kListCoverH, work_buf, work_sz);
-      p = base;
-      p.replace(pos, 8, "cover_home.bin");
-      book.write_cover_bin(p.c_str(), kHomeCoverW, kHomeCoverH, work_buf, work_sz);
-      p = base;
-      p.replace(pos, 8, "cover_sleep.bin");
-      book.write_sleep_cover_bin(p.c_str(), kSleepCoverW, kSleepCoverH, work_buf, work_sz);
-    }
-  }
-
+  covers.keep = ok;
   return ok;
 }
 

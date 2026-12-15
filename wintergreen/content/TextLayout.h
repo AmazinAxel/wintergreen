@@ -29,8 +29,11 @@ struct LayoutWord {
   bool continues_prev = false;  // true if placed adjacent to previous word (no inter-word gap)
 };
 
+// One line of a laid-out paragraph: its words are [first_word, first_word +
+// word_count) of the paragraph's own word array (LaidOutParagraph::words).
 struct LayoutLine {
-  std::vector<LayoutWord> words;
+  uint32_t first_word = 0;
+  uint32_t word_count = 0;
   bool hyphenated = false;   // true if line ends with a hyphen
   uint32_t text_offset = 0;  // byte offset of the first character from the start of the paragraph's text
 };
@@ -343,6 +346,7 @@ class TextLayout {
     // ParagraphType::Text:
     bool text_runs_empty = false;  // true when para.text.runs is empty
     std::vector<LayoutLine> lines;
+    std::vector<LayoutWord> words;  // every line's words, in order
     InlineImageInfo inline_img;
     std::vector<uint16_t> line_heights;                       // pre-computed per-line heights
     std::vector<uint16_t> line_baselines;                     // pre-computed per-line baselines

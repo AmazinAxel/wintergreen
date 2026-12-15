@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <climits>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <thread>
 
@@ -26,26 +27,69 @@ bool before_or_at(const UnitPos& a, uint16_t unit, uint16_t para) {
   return a.pos <= PagePosition{para, 0, 0};
 }
 
-void put_u16(std::vector<uint8_t>& out, uint16_t v) {
-  out.push_back(static_cast<uint8_t>(v));
-  out.push_back(static_cast<uint8_t>(v >> 8));
-}
-
 bool fits_u16(int v) {
   return v >= 0 && v <= 0xFFFF;
 }
+
+// Byte appender for the display list: the inline fast path is a store, the
+// growth path is out of line (std::vector::push_back is not inlined here and
+// was ~20% of serialize_page per byte).
+class Bytes {
+ public:
+  explicit Bytes(std::vector<uint8_t>& v) : v_(v) {
+    if (v_.size() < 8192)
+      v_.resize(8192);
+  }
+  void u8(uint8_t b) {
+    if (n_ == v_.size())
+      grow_(1);
+    v_[n_++] = b;
+  }
+  void u16(uint16_t x) {
+    if (n_ + 2 > v_.size())
+      grow_(2);
+    v_[n_++] = static_cast<uint8_t>(x);
+    v_[n_++] = static_cast<uint8_t>(x >> 8);
+  }
+  // k zero bytes at `at`, moving what follows.
+  void open_gap(size_t at, size_t k) {
+    if (n_ + k > v_.size())
+      grow_(k);
+    std::memmove(v_.data() + at + k, v_.data() + at, n_ - at);
+    std::memset(v_.data() + at, 0, k);
+    n_ += k;
+  }
+  void skip(size_t k) {
+    if (n_ + k > v_.size())
+      grow_(k);
+    n_ += k;
+  }
+  size_t size() const {
+    return n_;
+  }
+  uint8_t* data() {
+    return v_.data();
+  }
+
+ private:
+  [[gnu::noinline]] void grow_(size_t k) {
+    v_.resize(std::max(v_.size() * 2, n_ + k));
+  }
+  std::vector<uint8_t>& v_;
+  size_t n_ = 0;
+};
 
 // One page as a display list (WgbFormat.h), in the order the device draws:
 // lines, rules, images. Mirrors what ReaderScreen's draw did with the
 // PageContent: words of zero length and images with no size or a key past the
 // table were never drawn, so they are not stored.
-bool serialize_page(const PageContent& pc, const BitmapFontSet& fset, uint16_t image_count, std::vector<uint8_t>& out,
+bool serialize_page(const PageContent& pc, const BitmapFontSet& fset, uint16_t image_count, std::vector<uint8_t>& dst,
                     std::string& err) {
-  out.clear();
-  out.resize(2);
+  thread_local std::vector<uint8_t> out_buf;
+  Bytes out(out_buf);
+  out.u16(0);
   uint16_t items = 0;
   uint8_t cur_flags = 0;  // word flags in force; carried across lines
-  std::vector<uint8_t> glyphs;
 
   for (const PageContentItem& ci : pc.items) {
     const PageTextItem* ti = std::get_if<PageTextItem>(&ci);
@@ -61,12 +105,12 @@ bool serialize_page(const PageContent& pc, const BitmapFontSet& fset, uint16_t i
       err = "line does not fit its display-list record";
       return false;
     }
-    out.push_back(kWgbItemLine);
-    put_u16(out, static_cast<uint16_t>(baseline));
+    out.u8(kWgbItemLine);
+    out.u16(static_cast<uint16_t>(baseline));
     const size_t ink_at = out.size();  // ink_up, ink_down: known once the words are
-    out.push_back(0);
-    out.push_back(0);
-    out.push_back(static_cast<uint8_t>(nwords));
+    out.u8(0);
+    out.u8(0);
+    out.u8(static_cast<uint8_t>(nwords));
     int ink_up = 0, ink_down = 0;
     int prev_x = 0;
     for (const LayoutWord& w : ti->line.words) {
@@ -83,10 +127,10 @@ bool serialize_page(const PageContent& pc, const BitmapFontSet& fset, uint16_t i
         return false;
       }
       if (x >= prev_x && x - prev_x < kWgbAbsX) {
-        out.push_back(static_cast<uint8_t>(x - prev_x));
+        out.u8(static_cast<uint8_t>(x - prev_x));
       } else {
-        out.push_back(kWgbAbsX);
-        put_u16(out, static_cast<uint16_t>(x));
+        out.u8(kWgbAbsX);
+        out.u16(static_cast<uint16_t>(x));
       }
       prev_x = x;
       const uint8_t flags = static_cast<uint8_t>((static_cast<uint8_t>(w.style) & 0x03) | (font << 2) |
@@ -100,7 +144,14 @@ bool serialize_page(const PageContent& pc, const BitmapFontSet& fset, uint16_t i
         base -= static_cast<int>(f->y_advance(100)) * 20 / 100;
       else if (w.vertical_align == VerticalAlign::Sub)
         base += static_cast<int>(f->y_advance(100)) * 20 / 100;
-      glyphs.clear();
+      // The word's header (length, flags if they change, ink columns) is
+      // reserved in its short form and filled in once the glyphs are written
+      // straight after it.
+      const uint8_t new_flags = flags != cur_flags ? kWgbFlagsFollow : 0;
+      const size_t hdr_at = out.size();
+      const size_t hdr_len = 1 + (new_flags ? 1 : 0) + 3;
+      out.skip(hdr_len);
+      const size_t glyphs_at = out.size();
       const BitmapFont::Styled sf = f->styled(w.style);
       int cursor_q = x * 4, prev_idx = -1, prev_pen = x;
       int ink_l = INT_MAX, ink_r = INT_MIN;
@@ -112,12 +163,12 @@ bool serialize_page(const PageContent& pc, const BitmapFontSet& fset, uint16_t i
         }
         cursor_q += sf.kerning_q(prev_idx, idx);
         const int pen = (cursor_q + 2) / 4;
-        if (!glyphs.empty()) {
+        if (out.size() != glyphs_at) {
           if (pen - prev_pen < -128 || pen - prev_pen > 127) {
             err = "glyph step does not fit its display-list record";
             return false;
           }
-          glyphs.push_back(static_cast<uint8_t>(static_cast<int8_t>(pen - prev_pen)));
+          out.u8(static_cast<uint8_t>(static_cast<int8_t>(pen - prev_pen)));
         }
         const GlyphData g = sf.glyph_data_at(idx);
         if (g.bits) {
@@ -128,10 +179,10 @@ bool serialize_page(const PageContent& pc, const BitmapFontSet& fset, uint16_t i
         }
         const int v = idx < 0 ? kWgbNoGlyph : idx;
         if (v < 0x80) {
-          glyphs.push_back(static_cast<uint8_t>(v));
+          out.u8(static_cast<uint8_t>(v));
         } else {
-          glyphs.push_back(static_cast<uint8_t>(0x80 | (v >> 8)));
-          glyphs.push_back(static_cast<uint8_t>(v));
+          out.u8(static_cast<uint8_t>(0x80 | (v >> 8)));
+          out.u8(static_cast<uint8_t>(v));
         }
         cursor_q += g.advance_width;
         cursor_q = ((cursor_q + 2) / 4) * 4;
@@ -146,31 +197,34 @@ bool serialize_page(const PageContent& pc, const BitmapFontSet& fset, uint16_t i
       }
       // Conservative clamp: a box only ever grows.
       ink_l = std::max(-128, std::min(ink_l, 127));
-      if (glyphs.size() > 0xFFFF) {
+      const size_t nglyphs = out.size() - glyphs_at;
+      if (nglyphs > 0xFFFF) {
         err = "word does not fit its display-list record";
         return false;
       }
-      const uint8_t new_flags = flags != cur_flags ? kWgbFlagsFollow : 0;
-      if (glyphs.size() >= kWgbLongWord) {
-        out.push_back(kWgbLongWord | new_flags);
-        put_u16(out, static_cast<uint16_t>(glyphs.size()));
+      uint8_t* h = out.data() + hdr_at;
+      if (nglyphs >= kWgbLongWord) {
+        out.open_gap(hdr_at + 1, 2);  // the length's two bytes
+        h = out.data() + hdr_at;
+        *h++ = kWgbLongWord | new_flags;
+        wgb_write_u16(h, static_cast<uint16_t>(nglyphs));
+        h += 2;
       } else {
-        out.push_back(static_cast<uint8_t>(glyphs.size()) | new_flags);
+        *h++ = static_cast<uint8_t>(nglyphs) | new_flags;
       }
       if (new_flags) {
-        out.push_back(flags);
+        *h++ = flags;
         cur_flags = flags;
       }
-      out.push_back(static_cast<uint8_t>(static_cast<int8_t>(ink_l)));
-      put_u16(out, static_cast<uint16_t>(std::max(ink_r, 0)));
-      out.insert(out.end(), glyphs.begin(), glyphs.end());
+      *h++ = static_cast<uint8_t>(static_cast<int8_t>(ink_l));
+      wgb_write_u16(h, static_cast<uint16_t>(std::max(ink_r, 0)));
     }
     if (ink_up > 0xFF || ink_down > 0xFF) {
       err = "line does not fit its display-list record";
       return false;
     }
-    out[ink_at] = static_cast<uint8_t>(std::max(ink_up, 0));
-    out[ink_at + 1] = static_cast<uint8_t>(std::max(ink_down, 0));
+    out.data()[ink_at] = static_cast<uint8_t>(std::max(ink_up, 0));
+    out.data()[ink_at + 1] = static_cast<uint8_t>(std::max(ink_down, 0));
     ++items;
   }
 
@@ -178,25 +232,25 @@ bool serialize_page(const PageContent& pc, const BitmapFontSet& fset, uint16_t i
     const PageHrItem* h = std::get_if<PageHrItem>(&ci);
     if (!h)
       continue;
-    out.push_back(kWgbItemRule);
-    put_u16(out, h->x_offset);
-    put_u16(out, h->y_offset);
-    put_u16(out, h->width);
-    put_u16(out, h->height);
+    out.u8(kWgbItemRule);
+    out.u16(h->x_offset);
+    out.u16(h->y_offset);
+    out.u16(h->width);
+    out.u16(h->height);
     ++items;
   }
 
   auto image = [&](const PageImageItem& img) {
     if (img.width == 0 || img.height == 0 || img.key >= image_count)
       return;
-    out.push_back(kWgbItemImage);
-    put_u16(out, img.key);
-    put_u16(out, img.x_offset);
-    put_u16(out, img.y_offset);
-    put_u16(out, img.width);
-    put_u16(out, img.full_height > 0 ? img.full_height : img.height);
-    put_u16(out, img.y_crop);
-    put_u16(out, img.height);
+    out.u8(kWgbItemImage);
+    out.u16(img.key);
+    out.u16(img.x_offset);
+    out.u16(img.y_offset);
+    out.u16(img.width);
+    out.u16(img.full_height > 0 ? img.full_height : img.height);
+    out.u16(img.y_crop);
+    out.u16(img.height);
     ++items;
   };
   for (const PageContentItem& ci : pc.items) {
@@ -208,12 +262,13 @@ bool serialize_page(const PageContent& pc, const BitmapFontSet& fset, uint16_t i
   }
 
   wgb_write_u16(out.data(), items);
-  if (out.size() > kWgbMaxPageBytes) {
+  dst.assign(out.data(), out.data() + out.size());
+  if (dst.size() > kWgbMaxPageBytes) {
     err = "page display list larger than kWgbMaxPageBytes";
     return false;
   }
   // Self-check: what the device will parse is exactly what was written.
-  WgbPageView v(out.data(), out.size());
+  WgbPageView v(dst.data(), dst.size());
   while (v.skip()) {
   }
   if (!v.at_end()) {
@@ -222,6 +277,35 @@ bool serialize_page(const PageContent& pc, const BitmapFontSet& fset, uint16_t i
   }
   return true;
 }
+
+// Every page's display list of one layout, back to back, in 1 MiB blocks. One
+// growing vector copied (and page-faulted in) the lists written so far at
+// every doubling: ~6% of the time baking War and Peace.
+class ListStore {
+ public:
+  uint64_t size() const {
+    return size_;
+  }
+  void append(const uint8_t* p, size_t n) {
+    if (blocks_.empty() || blocks_.back().size() + n > blocks_.back().capacity()) {
+      blocks_.emplace_back();
+      blocks_.back().reserve(std::max(kBlock, n));
+    }
+    blocks_.back().insert(blocks_.back().end(), p, p + n);
+    size_ += n;
+  }
+  bool write(FILE* out) const {
+    for (const std::vector<uint8_t>& b : blocks_)
+      if (std::fwrite(b.data(), 1, b.size(), out) != b.size())
+        return false;
+    return true;
+  }
+
+ private:
+  static constexpr size_t kBlock = size_t{1} << 20;
+  std::vector<std::vector<uint8_t>> blocks_;
+  uint64_t size_ = 0;
+};
 
 bool copy_range(FILE* in, FILE* out, uint32_t from, uint32_t size) {
   if (std::fseek(in, static_cast<long>(from), SEEK_SET) != 0)
@@ -262,7 +346,7 @@ bool paginate_wgb(const char* path, const std::vector<std::vector<uint32_t>>& un
   const HyphenationLang lang = detect_language(reader.metadata().language);
 
   std::vector<WgbPage> pages[kWgbLayouts];
-  std::vector<uint8_t> lists[kWgbLayouts];  // every page's display list, back to back
+  ListStore lists[kWgbLayouts];  // every page's display list, back to back
   std::vector<uint32_t> chapter_pages[kWgbLayouts];
   std::string errs[kWgbLayouts];
 
@@ -296,17 +380,19 @@ bool paginate_wgb(const char* path, const std::vector<std::vector<uint32_t>>& un
         err = "spine file too large to paginate";
         return false;
       }
+      // One source for the whole spine file: its paragraphs are read once and
+      // the engine's laid-out paragraph cache carries from page to page (a
+      // fresh source per page re-read and re-laid out the paragraph each page
+      // starts in). Positions are then unit-relative, as the page records are.
       PagePosition pos{0, 0, 0};
+      WgbPageSource src(paras, offs[0], static_cast<uint16_t>(offs.size()), true);
+      engine.set_source(src);
       for (;;) {
         if (pos.text_offset > 0xFFFF) {
           err = "paragraph text offset does not fit a page record";
           return false;
         }
-        WgbPageSource src(paras, offs[pos.paragraph], static_cast<uint16_t>(offs.size() - pos.paragraph),
-                          pos.paragraph == 0);
-        engine.set_source(src);
-        const PagePosition local{0, pos.offset, pos.text_offset};
-        engine.set_position(local);
+        engine.set_position(pos);
         const PageContent pc = engine.layout();
         if (pc.items.empty() && pc.at_chapter_end)
           break;
@@ -314,16 +400,16 @@ bool paginate_wgb(const char* path, const std::vector<std::vector<uint32_t>>& un
           return false;
         pages[l].push_back(WgbPage{offs[pos.paragraph], pos.offset, static_cast<uint16_t>(pos.text_offset),
                                    static_cast<uint32_t>(lists[l].size()), static_cast<uint16_t>(dl.size())});
-        lists[l].insert(lists[l].end(), dl.begin(), dl.end());
+        lists[l].append(dl.data(), dl.size());
         where.push_back({static_cast<uint16_t>(u), pos});
         if (pc.at_chapter_end)
           break;
-        const PagePosition next = engine.next_page_start(local, pc.end);
-        if (next <= local) {
+        const PagePosition next = engine.next_page_start(pos, pc.end);
+        if (next <= pos) {
           err = "page would stall";
           return false;
         }
-        pos = PagePosition{static_cast<uint16_t>(pos.paragraph + next.paragraph), next.offset, next.text_offset};
+        pos = next;
         if (pos.paragraph >= offs.size())
           break;
       }
@@ -339,10 +425,13 @@ bool paginate_wgb(const char* path, const std::vector<std::vector<uint32_t>>& un
         ++unit;
         para = 0;
       }
-      uint32_t idx = 0;
-      for (uint32_t i = 0; i < where.size() && before_or_at(where[i], unit, para); ++i)
-        idx = i;
-      chapter_pages[l].push_back(idx);
+      // The last page starting at or before the chapter (page 0 if none):
+      // `where` is in reading order, so a binary search finds it.
+      const size_t after = static_cast<size_t>(
+          std::partition_point(where.begin(), where.end(),
+                               [&](const UnitPos& w) { return before_or_at(w, unit, para); }) -
+          where.begin());
+      chapter_pages[l].push_back(after > 0 ? static_cast<uint32_t>(after - 1) : 0);
     }
     return true;
   };
@@ -435,7 +524,7 @@ bool paginate_wgb(const char* path, const std::vector<std::vector<uint32_t>>& un
     list_base += static_cast<uint32_t>(lists[l].size());
   }
   for (uint8_t l = 0; ok && l < kWgbLayouts; ++l)
-    ok = std::fwrite(lists[l].data(), 1, lists[l].size(), out) == lists[l].size();
+    ok = lists[l].write(out);
   ok = std::fclose(out) == 0 && ok;
   reader.close();
   ok = ok && std::remove(path) == 0 && std::rename(tmp.c_str(), path) == 0;

@@ -17,7 +17,7 @@ namespace wintergreen {
 // converter never called these at all — it string-replaces "book.wgb" in its
 // own output path (WgbConverter.cpp).
 std::string cover_sleep_bin_path(const char* book_path);
-std::string cover_home_bin_path(const char* book_path);
+// (cover_home.bin has no helper: HomeScreen builds that path on the stack.)
 std::string cover_list_bin_path(const char* book_path);
 
 // Reading position, written beside the book as <book dir>/book.pos.

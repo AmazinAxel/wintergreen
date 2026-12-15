@@ -704,18 +704,8 @@ static bool selector_matches_n(const CssStylesheet::Selector& sel, const char* e
 }
 
 // ---------------------------------------------------------------------------
-// get() overloads: scan all rules, match selectors, sort, merge.
+// get(): scan all rules, match selectors, sort, merge.
 // ---------------------------------------------------------------------------
-
-CssRule CssStylesheet::get(const char* element, const char* id, const char* cls) const {
-  if (rules_.empty())
-    return {};
-
-  size_t el_len = element ? std::strlen(element) : 0;
-  size_t id_len = id ? std::strlen(id) : 0;
-  size_t cls_len = cls ? std::strlen(cls) : 0;
-  return get(element ? element : "", el_len, id, id_len, cls, cls_len);
-}
 
 CssRule CssStylesheet::get(const char* element, size_t element_len, const char* id, size_t id_len, const char* cls,
                            size_t cls_len) const {

@@ -239,9 +239,7 @@ class CssStylesheet {
     extend_from_sheet(s.c_str(), s.size());
   }
 
-  // Look up cascaded style for an element.
-  CssRule get(const char* element, const char* id, const char* cls) const;
-  // Overload accepting lengths (avoids null-termination requirement).
+  // Look up cascaded style for an element (lengths: no null-termination needed).
   CssRule get(const char* element, size_t element_len, const char* id, size_t id_len, const char* cls,
               size_t cls_len) const;
 

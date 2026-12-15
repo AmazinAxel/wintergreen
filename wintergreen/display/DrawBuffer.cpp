@@ -36,14 +36,50 @@ inline void put_row_(uint8_t* row, const uint8_t* s, int lo, int hi, int n, int 
     const int sh = bit0 & 7;
     uint8_t* d = row + (bit0 >> 3);
     const int last = (n - 1) >> 3;
-    for (int j = 0; j <= last; ++j, ++d) {
-      const auto mask = static_cast<uint8_t>(j == last ? 0xFFu << ((8 - (n & 7)) & 7) : 0xFFu);
-      apply_<Op>(d[0], static_cast<uint8_t>(s[j] >> sh), static_cast<uint8_t>(mask >> sh));
-      // Only touch the next byte when bits land there: past the row's last
-      // byte it is the next row, or past the end of the buffer.
-      const auto m_lo = static_cast<uint8_t>(mask << (8 - sh));
-      if (sh && m_lo)
-        apply_<Op>(d[1], static_cast<uint8_t>(s[j] << (8 - sh)), m_lo);
+    // Each destination byte takes the previous source byte's carry and this
+    // byte's head in one write; only the last source byte is masked. The byte
+    // after the run is touched only when bits land in it: past the row's last
+    // byte it is the next row, or past the end of the buffer.
+    const auto mlast = static_cast<uint8_t>(0xFFu << ((8 - (n & 7)) & 7));
+    const auto spill = static_cast<uint8_t>(mlast << (8 - sh));
+    if constexpr (Op != BlitOp::Copy) {
+      // Ink only sets (or clears) bits: no masks but the last byte's.
+      auto put = [](uint8_t& t, unsigned v) {
+        if constexpr (Op == BlitOp::InkWhite)
+          t |= static_cast<uint8_t>(v);
+        else
+          t &= static_cast<uint8_t>(~v);
+      };
+      unsigned prev = 0;  // ink bits of the previous source byte
+      for (int j = 0; j < last; ++j) {
+        const unsigned ink = static_cast<uint8_t>(~s[j]);
+        put(d[j], (prev << (8 - sh)) | (ink >> sh));
+        prev = ink;
+      }
+      const unsigned ink = static_cast<uint8_t>(~s[last] & mlast);
+      put(d[last], (prev << (8 - sh)) | (ink >> sh));
+      if (sh && spill)
+        put(d[last + 1], ink << (8 - sh));
+    } else {
+      // Copy: whole middle bytes are stored outright; the first, last and
+      // spill bytes keep the bits the run does not cover.
+      auto put = [](uint8_t& t, unsigned v, unsigned m) { t = static_cast<uint8_t>((t & ~m) | (v & m)); };
+      unsigned prev = 0;
+      unsigned head = 0;  // bits of d[last] that come from prev
+      if (last > 0) {
+        prev = s[0];
+        put(d[0], prev >> sh, 0xFFu >> sh);
+        for (int j = 1; j < last; ++j) {
+          const unsigned v = s[j];
+          d[j] = static_cast<uint8_t>((prev << (8 - sh)) | (v >> sh));
+          prev = v;
+        }
+        head = static_cast<uint8_t>(0xFFu << (8 - sh));
+      }
+      const unsigned tail = s[last] & mlast;
+      put(d[last], (prev << (8 - sh)) | (tail >> sh), head | (mlast >> sh));
+      if (sh && spill)
+        put(d[last + 1], tail << (8 - sh), spill);
     }
     return;
   }
@@ -268,11 +304,19 @@ bool DrawBuffer::show_sleep_image_embedded() {
   const int cols = std::min(w, DisplayFrame::kPanelWidth);
   // Anything the image does not cover stays white.
   memset(buf_, 0xFF, kBufSize);
+  // 0 = white, 1 = light, 2 = dark, 3 = black; threshold at the midpoint, so a
+  // pixel is black when its high bit is set. Two source bytes (8 pixels) make
+  // one destination byte; a last partial byte goes pixel by pixel.
+  const auto dark4 = [](uint8_t s) {
+    return static_cast<unsigned>(((s >> 4) & 0x8) | ((s >> 3) & 0x4) | ((s >> 2) & 0x2) | ((s >> 1) & 0x1));
+  };
+  const int whole = cols / 8;
   for (int y = 0; y < rows; ++y) {
     const uint8_t* src_row = data + static_cast<size_t>(y) * src_stride;
     uint8_t* dst = buf_ + static_cast<size_t>(y) * kStride;
-    for (int x = 0; x < cols; ++x) {
-      // 0 = white, 1 = light, 2 = dark, 3 = black; threshold at the midpoint.
+    for (int b = 0; b < whole; ++b)
+      dst[b] = static_cast<uint8_t>(~((dark4(src_row[2 * b]) << 4) | dark4(src_row[2 * b + 1])));
+    for (int x = whole * 8; x < cols; ++x) {
       const uint8_t v = (src_row[x / 4] >> (6 - (x % 4) * 2)) & 0x3;
       if (v >= 2)
         dst[x / 8] &= static_cast<uint8_t>(~(0x80u >> (x % 8)));

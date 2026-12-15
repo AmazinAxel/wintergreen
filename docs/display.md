@@ -144,6 +144,9 @@ floor:
 - **A page turn renders inside the update** (gray pages, 2026-11-25): the new page's
   list per 16-row strip, diffed against the planes on the glass, changed strips queued
   over DMA while the next renders (at most both planes of the panel, ~20 ms at 40 MHz).
+  Render + slot pass is ~1.4M RV32 instructions per turn (~46K per strip, ~0.3 ms at
+  160 MHz; rv32 simulator count 2026-12-14), below one window's SPI time (~0.64 ms), so the
+  turn is expected to be SPI-bound.
   Not measured on the device yet; the 1-bit pre-draw it replaced made a forward turn a
   memcpy.
 - **Bulk SPI is interrupt-driven, not polled.** `EInkDisplay::sendData` uses

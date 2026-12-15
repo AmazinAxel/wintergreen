@@ -18,7 +18,7 @@ spine files with nothing kept are left out. The WGB stores, per layout, the page
 kept entry starts on; there are no labels, and the quick menu shows kept entry i as the
 number i + 1. Names exist only in the review: `books` prints them raw from the EPUB
 (whitespace collapsed, nothing renumbered or renamed). The EPUB's own NCX is ignored by the
-bake. The reviewed EPUB carries the list as `wg.ncx`, dropped entries as `class="wgdrop"`,
+bake (not even parsed). The reviewed EPUB carries the list as `wg.ncx`, dropped entries as `class="wgdrop"`,
 so a re-review starts from it and can restore them.
 
 **Pages are fully baked** (`WgbPaginator.cpp`, called by the converter): every page of all
@@ -117,6 +117,12 @@ The three cover files are written only when the EPUB has a cover. The `book.wgb`
 not arbitrary — `convert_epub_to_wgb_streaming()` looks for the literal string `book.wgb` in
 the output path and writes the covers beside it, so renaming the output breaks cover
 extraction silently.
+
+A JPEG cover is decoded once to a full-resolution gray plane, and all three sizes are scaled
+and dithered from it. The covers are written on a thread of their own (own zip handle) while
+the book converts, and are deleted if the conversion fails, so a failed bake still leaves no
+cover files. Inline images are decoded in parallel (one zip handle and work buffer per worker)
+and written in table order; an image referenced more than once is decoded once.
 
 **Finding the cover in the EPUB is three fallbacks deep**, and it has to be. `EpubParser`
 used to accept only `<meta name="cover" content="ID">` in the OPF metadata, which EPUB 3 does
@@ -222,8 +228,9 @@ emitted as C arrays (`kFontData_ui_*_wgf`).
 ### Sleep images (MGR2)
 
 `resources/sleep.mgr`, flashed verbatim into the `sleep` partition and read straight out of
-the mapping by `DrawBuffer::Mgr2Source_` — there is no file-backed variant, so fetching a row
-is a pointer add.
+the mapping by `DrawBuffer::show_sleep_image_embedded()`, which thresholds at the midpoint
+(black = a pixel's high bit) and packs eight pixels into each frame byte. There is no
+file-backed variant.
 
 ```
 width    uint16 LE      height   uint16 LE
@@ -408,8 +415,8 @@ FreeRTOS and the heap allocator are all load-bearing. The few genuinely dead pie
 `__d_vfprintf`/`__d_vfscanf` (~5 KB) — are reachable only through IDF code, so removing them
 means patching the framework in place.
 
-rodata is dominated by the three UI fonts (54,138) and the hyphenation trie (26,943) —
-together 87% of it. Both could move to a flash partition like the reader font did (mmapped
+rodata is dominated by the three UI fonts (54,138). (The hyphenation trie is host-only: it is
+used at bake time and is not in the image.) The fonts could move to a flash partition like the reader font did (mmapped
 flash and rodata are both XIP, so it would be free at runtime), but the image is not under
 pressure.
 
