@@ -44,13 +44,13 @@ using wintergreen::SyncState;
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
 
 #include "WintergreenConfig.h"
 #include "esp_event.h"
-#include "esp_heap_caps.h"
 #include "esp_http_client.h"
 #include "esp_netif.h"
 #include "esp_pm.h"
@@ -83,6 +83,16 @@ inline volatile bool g_keep_awake = false;
 
 inline wintergreen::Application* g_app = nullptr;
 inline wintergreen::DrawBuffer* g_buf = nullptr;
+
+// Before every card access from the worker (CLAUDE.md: SD shares SPI2 with the
+// panel). Today the only waveform during a sync is the row's "Syncing" repaint
+// at the start, but the worker cannot know that, and a check of an idle panel
+// is one BUSY read. Waits the waveform only, never touches the UI task's SPI
+// queue (DrawBuffer::wait_panel_idle), as usb_books.h does.
+inline void panel_idle_() {
+  if (g_buf)
+    g_buf->wait_panel_idle();
+}
 
 inline EventGroupHandle_t g_wifi_events = nullptr;
 inline constexpr int kConnectedBit = BIT0;
@@ -184,7 +194,8 @@ struct WifiGuard {
 //
 // The response has two known keys, each holding an array of strings. A JSON
 // library for that is a dependency to avoid; this is ~30 lines and only ever
-// sees output from our own server.
+// sees output from our own server. The request's strings are written by
+// append_escaped_ below. tools/tests/json_scan_test.cpp extracts this section.
 
 // Find `"key"` at the top level and return the offset just past its colon.
 inline size_t find_key_(const std::string& s, const char* key) {
@@ -218,6 +229,29 @@ inline std::vector<std::string> parse_string_array_(const std::string& s, size_t
     out.push_back(std::move(item));
   }
   return out;
+}
+
+// One JSON string literal for the request. Control characters (< 0x20) are
+// escaped too: one raw tab or newline in a finished book's title (EPUB metadata)
+// made the whole POST invalid JSON, so every sync failed for as long as that
+// book was in done[]. Bytes >= 0x80 (UTF-8) pass through as they are.
+inline void append_escaped_(std::string& out, std::string_view s) {
+  static const char kHex[] = "0123456789abcdef";
+  out.push_back('"');
+  for (const char ch : s) {
+    const auto c = static_cast<unsigned char>(ch);
+    if (c == '"' || c == '\\') {
+      out.push_back('\\');
+      out.push_back(ch);
+    } else if (c < 0x20) {
+      out += "\\u00";
+      out.push_back(kHex[c >> 4]);
+      out.push_back(kHex[c & 0x0F]);
+    } else {
+      out.push_back(ch);
+    }
+  }
+  out.push_back('"');
 }
 
 // ── HTTP ───────────────────────────────────────────────────────────────────
@@ -322,11 +356,9 @@ inline bool http_get_file_(const std::string& url_path, const std::string& dest)
   }
 
   const std::string tmp = dest + ".tmp";
-  // The card shares SPI2 with the panel; a write during a waveform corrupts the
-  // update in flight.
-  if (g_buf)
-    g_buf->wait_panel_idle();
-  std::remove(tmp.c_str());
+  panel_idle_();
+  // "wb" truncates a .tmp left by an interrupted run (FA_CREATE_ALWAYS); a
+  // remove() first only cost another path walk of the card's root directory.
   FILE* f = std::fopen(tmp.c_str(), "wb");
   if (!f) {
     esp_http_client_close(g_http);
@@ -344,6 +376,7 @@ inline bool http_get_file_(const std::string& url_path, const std::string& dest)
   static constexpr int kMaxResumes = 5;
   DownloadBuf buf;
   if (!buf.open()) {
+    panel_idle_();
     std::fclose(f);
     esp_http_client_close(g_http);
     std::remove(tmp.c_str());
@@ -363,6 +396,7 @@ inline bool http_get_file_(const std::string& url_path, const std::string& dest)
       written += r;
       if (fill == buf.cap) {
         crc = wg_verify::crc_(crc, buf.data, fill);
+        panel_idle_();
         if (std::fwrite(buf.data, 1, fill, f) != fill) {
           ok = false;
           break;
@@ -397,9 +431,11 @@ inline bool http_get_file_(const std::string& url_path, const std::string& dest)
   }
   if (ok && fill) {
     crc = wg_verify::crc_(crc, buf.data, fill);
+    panel_idle_();
     if (std::fwrite(buf.data, 1, fill, f) != fill)
       ok = false;
   }
+  panel_idle_();
   if (std::fclose(f) != 0)
     ok = false;
   esp_http_client_close(g_http);
@@ -417,9 +453,10 @@ inline bool http_get_file_(const std::string& url_path, const std::string& dest)
   // Read back: what is on the card must be what arrived (verify_file.h). A
   // mismatch drops the .tmp; the book is offered again next sync.
   if (ok)
-    ok = wg_verify::file_matches_([] { if (g_buf) g_buf->wait_panel_idle(); }, tmp.c_str(),
+    ok = wg_verify::file_matches_(panel_idle_, tmp.c_str(),
                                   static_cast<uint64_t>(written), crc, buf.data, buf.cap);
 
+  panel_idle_();
   if (!ok) {
     std::remove(tmp.c_str());
     return false;
@@ -453,28 +490,18 @@ inline std::string url_escape_(const std::string& s) {
   return out;
 }
 
-// ── JSON emission ──────────────────────────────────────────────────────────
-
-inline void append_escaped_(std::string& out, const std::string& s) {
-  out.push_back('"');
-  for (const char c : s) {
-    if (c == '"' || c == '\\')
-      out.push_back('\\');
-    out.push_back(c);
-  }
-  out.push_back('"');
-}
-
 // ── The sync itself ────────────────────────────────────────────────────────
 
-inline bool run_sync_() {
+// The request body: every indexed book's folder in have[], the finished ones in
+// done[]. Reads the index off the card if nothing has loaded it yet.
+inline std::string build_request_() {
   using wintergreen::BookIndex;
 
-  const char* books_dir = wintergreen::kCardRoot;
-
   auto& index = BookIndex::instance();
-  if (index.entries().empty())
+  if (index.entries().empty()) {
+    panel_idle_();
     index.load(g_app->index_path());
+  }
 
   // One pass over the index builds both request fields.
   std::string req = "{\"have\":[";
@@ -502,35 +529,50 @@ inline bool run_sync_() {
       done_json += "{\"dir\":";
       append_escaped_(done_json, dir);
       done_json += ",\"title\":";
-      append_escaped_(done_json, std::string(e.title.view(index.pool())));
+      append_escaped_(done_json, e.title.view(index.pool()));
       done_json += ",\"author\":";
-      append_escaped_(done_json, std::string(e.author.view(index.pool())));
+      append_escaped_(done_json, e.author.view(index.pool()));
       done_json.push_back('}');
     }
   }
   req += "],";
   req += done_json + "]}";
+  return req;
+}
+
+// The part that needs the network: the POST, then every download. False only
+// when the POST failed (downloads that fail are skipped and re-offered next
+// time). Books the server confirmed finished come back in `del`; they are
+// unlinked by finish_sync_ once the radio is off.
+inline bool run_sync_(const std::string& req, std::vector<std::string>& del, bool& index_changed) {
+  using wintergreen::BookIndex;
+
+  const char* books_dir = wintergreen::kCardRoot;
+  auto& index = BookIndex::instance();
 
   std::string resp;
   if (!http_post_(req, resp))
     return false;
 
   const std::vector<std::string> get = parse_string_array_(resp, find_key_(resp, "get"));
-  const std::vector<std::string> del = parse_string_array_(resp, find_key_(resp, "delete"));
-
-  bool index_changed = false;
+  del = parse_string_array_(resp, find_key_(resp, "delete"));
 
   // 1. Download new books.
   for (const std::string& dir : get) {
     const std::string book_dir = std::string(books_dir) + "/" + dir;
-    if (g_buf)
-      g_buf->wait_panel_idle();
+    panel_idle_();
     ::mkdir(book_dir.c_str(), 0777);
 
     const std::string wgb = book_dir + "/book.wgb";
     const std::string url_dir = url_escape_(dir);
-    if (!http_get_file_("/booksync/" + url_dir + "/book.wgb", wgb))
-      continue;  // leave the rest of the sync running; retried next time
+    if (!http_get_file_("/booksync/" + url_dir + "/book.wgb", wgb)) {
+      // Leave the rest of the sync running; retried next time. The folder made
+      // above goes again if nothing is in it (rmdir refuses a non-empty one,
+      // so a book already there is untouched).
+      panel_idle_();
+      ::rmdir(book_dir.c_str());
+      continue;
+    }
 
     // Covers are optional — an EPUB without one produces no cover files at all,
     // and a missing one draws a placeholder. cover.bin is no longer made; the
@@ -549,10 +591,13 @@ inline bool run_sync_() {
     // it here means the next sync re-offers it, since the device stops claiming
     // to have it.
     std::string title, author;
+    panel_idle_();
     if (!wintergreen::read_book_meta(wgb, title, author)) {
-      std::remove(wgb.c_str());
-      for (const char* cover : {"cover.bin", "cover_list.bin", "cover_home.bin", "cover_sleep.bin"})
-        std::remove((book_dir + "/" + cover).c_str());
+      for (const char* f : {"book.wgb", "cover.bin", "cover_list.bin", "cover_home.bin", "cover_sleep.bin"}) {
+        panel_idle_();
+        std::remove((book_dir + "/" + f).c_str());
+      }
+      panel_idle_();
       ::rmdir(book_dir.c_str());
       continue;
     }
@@ -561,13 +606,26 @@ inline bool run_sync_() {
     index_changed = true;
   }
 
-  // 2. Remove what the server confirmed it has recorded.
+  return true;
+}
+
+// Card-only work after a successful POST, run once the radio is down (it needs
+// no network, and the index save may also rebuild the thumbnail pack: card
+// reads and writes that used to keep the radio on).
+inline void finish_sync_(const std::vector<std::string>& del, bool index_changed) {
+  using wintergreen::BookIndex;
+
+  const char* books_dir = wintergreen::kCardRoot;
+  auto& index = BookIndex::instance();
+
+  // Remove what the server confirmed it has recorded.
   for (const std::string& dir : del) {
     const std::string book_dir = std::string(books_dir) + "/" + dir;
-    if (g_buf)
-      g_buf->wait_panel_idle();
-    for (const char* f : {"book.wgb", "book.pos", "cover.bin", "cover_list.bin", "cover_home.bin", "cover_sleep.bin"})
+    for (const char* f : {"book.wgb", "book.pos", "cover.bin", "cover_list.bin", "cover_home.bin", "cover_sleep.bin"}) {
+      panel_idle_();
       std::remove((book_dir + "/" + f).c_str());
+    }
+    panel_idle_();
     ::rmdir(book_dir.c_str());
     index.remove_entry(book_dir + "/book.wgb");
     index_changed = true;
@@ -580,11 +638,10 @@ inline bool run_sync_() {
   // remove_entry only set dirty_ — deliberately, so a batch of them costs one
   // index write — so nothing else here would tell the screens anything changed.
   if (index_changed) {
+    panel_idle_();
     index.save(g_app->index_path());
     index.bump_generation();
   }
-
-  return true;
 }
 
 // ── Worker ─────────────────────────────────────────────────────────────────
@@ -681,9 +738,11 @@ inline bool resolve_server_(std::string& url_out, bool use_cache, bool* from_cac
   if (ipaddr_aton(wintergreen::config::syncServer, &parsed) && IP_IS_V4(&parsed)) {
     addr = ip_2_ip4(&parsed)->addr;
   } else {
-    const uint32_t cached = use_cache ? load_cached_ip_() : 0;
-    if (cached) {
-      addr = cached;
+    // Read once: the same value decides both whether to skip the lookup and
+    // whether its answer needs writing back.
+    const uint32_t stored = load_cached_ip_();
+    if (use_cache && stored) {
+      addr = stored;
       *from_cache = true;
     } else {
       // IPv4 only: lwIP is built without IPv6 here.
@@ -695,7 +754,7 @@ inline bool resolve_server_(std::string& url_out, bool use_cache, bool* from_cac
         return false;
       addr = reinterpret_cast<struct sockaddr_in*>(res->ai_addr)->sin_addr.s_addr;
       freeaddrinfo(res);
-      if (addr != load_cached_ip_())
+      if (addr != stored)
         save_cached_ip_(addr);
     }
   }
@@ -709,7 +768,7 @@ inline bool resolve_server_(std::string& url_out, bool use_cache, bool* from_cac
 }
 
 // One sync against g_base_url, on its own HTTP handle.
-inline bool sync_once_() {
+inline bool sync_once_(const std::string& req, std::vector<std::string>& del, bool& index_changed) {
   esp_http_client_config_t hc = {};
   hc.url = g_base_url.c_str();
   hc.timeout_ms = kHttpTimeoutMs;
@@ -724,7 +783,7 @@ inline bool sync_once_() {
   if (wintergreen::config::kSyncToken[0] != '\0')
     esp_http_client_set_header(g_http, "Authorization",
                                (std::string("Bearer ") + wintergreen::config::kSyncToken).c_str());
-  const bool ok = run_sync_();
+  const bool ok = run_sync_(req, del, index_changed);
   esp_http_client_cleanup(g_http);
   g_http = nullptr;
   return ok;
@@ -738,12 +797,18 @@ inline void sync_task(void*) {
   if (esp_pm_lock_create(ESP_PM_CPU_FREQ_MAX, 0, "sync", &cpu_lock) == ESP_OK)
     esp_pm_lock_acquire(cpu_lock);
 
+  std::vector<std::string> del;
+  bool index_changed = false;
   bool ok = false;
   {
     WifiGuard guard;  // radio down on every path out of this scope
     bool from_cache = false;
     if (bring_up_wifi_(guard) && resolve_server_(g_base_url, true, &from_cache)) {
-      ok = sync_once_();
+      // Built only now, not before the radio: esp_wifi_init() wants ~50 KB of
+      // internal heap and fails quietly short of it (docs/sync.md), and a
+      // large library's request is several KB. Building it is CPU only.
+      const std::string req = build_request_();
+      ok = sync_once_(req, del, index_changed);
       // **A cached address is a hint, not the answer.** It used to be trusted
       // forever, so once the server's DHCP lease moved every sync failed and
       // nothing ever looked the name up again. run_sync_ fails only when the
@@ -751,10 +816,12 @@ inline void sync_task(void*) {
       if (!ok && from_cache) {
         save_cached_ip_(0);
         if (resolve_server_(g_base_url, false, &from_cache))
-          ok = sync_once_();
+          ok = sync_once_(req, del, index_changed);
       }
     }
   }
+  if (ok)
+    finish_sync_(del, index_changed);
 
   if (cpu_lock) {
     esp_pm_lock_release(cpu_lock);

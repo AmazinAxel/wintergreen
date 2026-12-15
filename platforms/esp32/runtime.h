@@ -2,7 +2,6 @@
 
 #include <cstdint>
 
-#include "esp_heap_caps.h"
 #include <optional>
 
 #include "esp_adc/adc_cali.h"
@@ -59,8 +58,17 @@ class Esp32Runtime final : public wintergreen::IRuntime {
           xSemaphoreTake(g_ui_wake, wait);
         else
           vTaskDelay(wait);
+      } else if (g_ui_wake) {
+        // Overran: block up to one tick so IDLE (the only task below this one)
+        // runs (pdMS_TO_TICKS(1) rounds to 0 and only yields), ended by input
+        // like the wait above. A give that landed during the long frame (a
+        // BUSY edge, a press) is consumed here at once instead, with no tick:
+        // update() is about to see it anyway, and left pending it ended the
+        // next idle wait at once for an extra empty frame. Frames that wait on
+        // the panel block there, so IDLE is not starved by a run of these.
+        xSemaphoreTake(g_ui_wake, 1);
       } else {
-        vTaskDelay(1);  // 1 tick; pdMS_TO_TICKS(1) rounds to 0 and only yields
+        vTaskDelay(1);
       }
     }
     const uint32_t frame_end = millis();
