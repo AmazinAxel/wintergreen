@@ -61,9 +61,21 @@ Guaranteed by two things, both of which have a tempting wrong version:
   Each ends with its own `save()`, so one call per downloaded book rewrites the whole ~30 KB
   index per book. The sync uses the in-memory `remove_entry()` / `add_entry()`, which only
   set `dirty_`, and saves once at the end.
-- **Downloads stream to `.tmp` then rename** (`remove()` first — FatFs `f_rename` does not
-  replace). An interrupted download leaves a `.tmp`, never a truncated `book.wgb` that the
+- **Downloads stream to `.tmp` then rename** (`fopen("wb")` truncates a stale `.tmp`;
+  `remove()` the target before the rename — FatFs `f_rename` does not replace). A failed
+  `book.wgb` download `rmdir`s its folder again (a non-empty one stays). An interrupted download leaves a `.tmp`, never a truncated `book.wgb` that the
   reader would happily open.
+
+**Card-only work happens after the radio is down.** `run_sync_` does the POST and the
+downloads and returns the confirmed deletions; `finish_sync_` unlinks them and does the one
+index save (which rebuilds the thumbnail pack after any add/remove) once `WifiGuard` has torn
+Wi-Fi down. The request body is still built only after Wi-Fi is up, so `esp_wifi_init`'s
+~50 KB internal-heap need is not raised by it.
+
+**Request strings:** `append_escaped_` escapes `"`, `\` and every control character
+(`\u00XX`); a raw tab in a finished book's title once made the POST invalid JSON.
+`tools/tests/json_scan_test.cpp` covers it (`frag.inc` is the whole "Tiny JSON scanning"
+section).
 
 ### Reading positions are not synced — removed, don't re-add
 
@@ -199,7 +211,8 @@ would cut the radio with files half written.
 **All buttons are ignored while a sync runs, power included** (`main.cpp` empties the
 `ButtonState` while `wg_sync::active()`). The low-battery cutoff stays suppressed too
 (`keep_awake()`), so a sync always runs to its end. Timeouts bound it: 20 s Wi-Fi connect,
-8 s per HTTP read.
+8 s per HTTP read. Every card access from the worker goes through `panel_idle_()` (wait the
+waveform only), as in `usb_books.h`.
 
 **Speed floor: ~300 KB/s, serial on purpose** (`DownloadBuf`). Measured 2026-11-12, 4 MB books:
 

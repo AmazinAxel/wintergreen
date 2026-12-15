@@ -212,6 +212,9 @@ Four things the hidden list depends on:
 
 ### ListMenuScreen
 
+Copied labels live in one `std::string` arena (`add_item`), views via `add_item_view`; no
+per-item indent.
+
 **`Button::Undo`** (`Input.h`, index 7, press-only, never in `current`) is injected only
 by the clicker's hold (`docs/bluetooth.md`): it means "revert the step the last press
 made, without drawing; an action follows". Here: `undo_selected_` (cursor before the last

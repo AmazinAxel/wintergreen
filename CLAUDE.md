@@ -22,7 +22,9 @@ pio run -t upload
 pio device monitor      # 115200
 ```
 - `/dev/ttyACM0`, `303A:1001` (native USB JTAG/serial). `upload_port` unset on purpose (autodetect).
-- No desktop build. Only host build = `tools/books`. It and `platforms/esp32/CMakeLists.txt` list core sources explicitly: add/delete core `.cpp` → edit both, else CMake fails at generate naming `idf_component_register`. Exception: `display/DrawBuffer.cpp` and `display/GrayPage.cpp` are firmware-only (converter includes `DrawBuffer.h` for constants, never draws); host tests compile them.
+- No desktop build. Only host build = `tools/books` (its `core_*` libraries + `books_core`; `tools/tests/CMakeLists.txt` links the same libraries). It and `platforms/esp32/CMakeLists.txt` list core sources explicitly: add/delete core `.cpp` → edit both (in tools/books, into the `core_*` group the tests link, if they need it), else CMake fails at generate naming `idf_component_register`. Exception: `display/DrawBuffer.cpp` and `display/GrayPage.cpp` are firmware-only (converter includes `DrawBuffer.h` for constants, never draws); host tests compile them (`gray` library in `tools/tests/CMakeLists.txt`).
+- `flake.nix` packages `books` from a fileset (tools/books, convert_epubs.cpp, wintergreen/content, FontManager.h, display/*.h, miniz, Libron.bin): other edits keep its hash. A new include outside it → add it there, or the nix build fails while the local one works.
+- `platforms/esp32/CMakeLists.txt` REQUIRES lists every IDF component the firmware includes (esp_timer, esp_adc, esp_pm, bt, esp_driver_usb_serial_jtag, ...); a plain ESP-IDF build fails on a missing one even where PlatformIO links it.
 - `ESP_PLATFORM` (IDF macro) = firmware/host-converter seam. Stays.
 - Flash DIO @ 80 MHz (`sdkconfig.defaults`). QIO bricks boot (bootloader quad self-upgrade never finishes). DIO@80 = QIO@40 = 20 MB/s. `board_build.flash_mode` inert under espidf.
 - SD clock (`platforms/esp32/sdcard.h`) divides 80 MHz APB: 80/40/26.7/20 only. 40 fails (12.5 ns half-period < 14 ns card output delay; panel fine at 40, write-only). 26.67 fails (empty book list). 20 = ceiling. Card `input_delay` unreachable via `sdspi_device_config_t` (would need IDF patch).
@@ -170,7 +172,7 @@ tools/
   make_sleep_image.py      PNG → MGR2
   merge-bin.sh             single flash-at-0x0 release image
   books/                   `books` (flake package): review every EPUB in ~/Downloads/books (title/author/cover sixel/chapters), bake, one tar | ssh: WGB → `/media/books/<slug>/`, reviewed EPUB (wg.ncx, dropped = class="wgdrop") → `/media/books/.epubs/<Title> by <Author>.epub`; uploaded EPUBs then deleted locally (failed ones stay). Nothing kept on PC. Own CMakeLists, explicit sources. `--usb`: also copy books to the reader over USB (before ssh). `--reuse`: first fetch `.epubs` minus `.sync.json` `finished` into ~/Downloads/books to rebake. Neither by default
-  tests/                   host checks; run.sh
+  tests/                   host checks; run.sh + CMakeLists.txt (pulls in tools/books)
 ```
 
 ### Where behaviour lives
@@ -185,6 +187,7 @@ tools/
 
 ## USB = flashing + book upload
 - Only protocol: `platforms/esp32/usb_books.h` (owner's call, 2026-11-19), upload-only (`books --usb`): magic `WGBK`, book folders → card via `.tmp`+rename, one 4 KB chunk in flight (driver ISR drops what exceeds its RX ring), index saved once, buttons dead + `keep_awake()` during a session. Receiver task blocks with no timeout; in-session reads bounded 5 s (only exit from a dead host). Its card writes run on its own task: `wait_panel_idle()` there waits the waveform only (never touches the UI task's SPI queue). No console, no commands, nothing read back; old `serial_communication.h` (delete/rename/open/inject, `g_index_op`) stays gone.
+- Session starts on the UI thread: the receiver raises `g_want` and blocks; `wg_usb::poll()` (top of the loop) waits the panel, `flush_persist()`s, loads the index if empty, sets `g_busy`, then releases it. Deferred while a Wi-Fi sync runs (`poll(wg_sync::active())`).
 - No USB detection at all (removed 2026-11-11): auto-sleep and low-battery cutoff run while plugged. Flash within `kAutoSleepMinutes` of waking, or start upload and hold power. `keep_awake()` = sync + USB upload only.
 
 ## No logging
@@ -203,7 +206,7 @@ Raw partitions in `platforms/esp32/default_16MB.csv`:
 - `tools/generate_assets.py` pre-build: inflates `resources/Libron.bin` (`[uint32 raw size][zlib]`) on build machine, copies `sleep.mgr`, writes to `$BUILD_DIR`, checks partition size, appends to `FLASH_EXTRA_IMAGES` (one esptool run, 4 images). Rewrites only on byte change.
 - Runtime: `RawPartition::map()` (`font_partition.h`) = `esp_partition_find_first` + `esp_partition_mmap`; no header/CRC/copy/inflate. `FontManager::init()` parses WGFS from mapping; `main.cpp` passes sleep mapping to `DrawBuffer::set_sleep_image()`.
 - Replaced first-boot provisioning (~15 s "Installing fonts...", font stored twice).
-- New asset = edit 3 in step: CSV, `PARTITIONS` in `generate_assets.py`, `map()` call site. Python asserts fit.
+- New asset = CSV row + its name in `generate_assets.py` (`_partitions((...))` and the image loop) + `map()` call site. Offsets/sizes are read from the CSV. Python asserts fit.
 - Font partition holds inflated 1.03 MB, not compressed. Intentional. Grown 1 → 2 MB 2026-11-25 (two-plane Libron; sleep moved to `0xE90000`).
 - Libron = two planes per glyph (`hi` gray-or-black, `lo` black, set = ink, `lo` ⊆ `hi`), drawn only by `GrayPage`; `ui_font_*.h` stay one 1-bit plane (clear = ink). Nothing in a WGF says which: `BitmapFont::init(..., planes)`, `FontManager` passes 2.
 - Every WGF (Libron bundle, `ui_font_*.h`) carries each glyph twice: row-major + column-major (`col_bitmap_offset`/`col_index_offset`, appended by `tools/wgf_columns.py`, idempotent, derived from existing bitmaps so pixels never change). Portrait glyphs = `blit_cols_` byte copy (UI) / column copy (`GrayPage`, required: no transpose path). `make_font.py` calls `add_columns()`.
@@ -236,6 +239,7 @@ No firmware-made dirs on card. Three hidden root files, one in `.hidden/`, + one
 - `save_settings_()` builds `std::string`, compares `settings_written_`, skips if same (called every sleep/open/pop). Starts empty → first save after boot always writes (normalises old files).
 
 ## Conventions
+- No `std::deque`/`std::queue` (libstdc++ allocates a 512 B node + map at construction; none left in the image). Directory walks use a vector walked by index.
 - Two-space indent, `snake_case_` private members, `k` constants, `Deg90` = portrait.
 - Screens are `Application` members, not heap; `free_items_storage()` in `stop()` frees list RAM, keeps cursor.
 - Hyphenation English only, host-only (`content/hyphenation/Liang/`); `HyphenationLang` = `None`, `English`.
@@ -250,14 +254,14 @@ No firmware-made dirs on card. Three hidden root files, one in `.hidden/`, + one
 Per-char sum slightly wider than `word_width()` (which applies class kerning, mostly negative) → cuts ≤1 char early, never overruns. Need exact kerned width → `word_width` once on final byte count (draw path does).
 
 ### Tests
-Host-side, no framework, one `main()` + asserts each, ASan/UBSan. `tools/tests/run.sh` builds + runs all; pass books (`.wgb`, `.epub`, or dir) for the page-section test (EPUBs baked by sanitized `convert_epubs`, the books pipeline without prompts). No system compiler:
+Host-side, no framework, one `main()` + asserts each, ASan/UBSan at -O1. `tools/tests/run.sh` builds all through one CMake project (`tools/tests/CMakeLists.txt`, which pulls in `tools/books`: each source compiled once for tests and bake) into `.build/tests` (gitignored, kept: reruns are incremental, ~2 s without books; `WG_TEST_BUILD=<dir>` builds elsewhere; another compiler path wipes it), then runs tests, one sanitized `convert_epubs` per EPUB and the book checks in parallel. Pass books (`.wgb`, `.epub`, or dir) for the page-section test (EPUBs baked by sanitized `convert_epubs`, the books pipeline without prompts). New test = `wg_test(name libs...)` + `UNIT_TESTS` in `tools/tests/CMakeLists.txt` + `TESTS` in run.sh. No system compiler:
 ```
 nix shell nixpkgs#gcc nixpkgs#cmake nixpkgs#gnumake -c tools/tests/run.sh ~/books
 ```
 
 | Test | Covers |
 |---|---|
-| `json_scan_test.cpp` | sync reply scanner, every truncation of a valid reply |
+| `json_scan_test.cpp` | sync reply scanner, every truncation of a valid reply; request string escaping (every byte, control chars) |
 | `baked_line_test.cpp` | `GrayPage` page = independent 3-level per-pixel render of the PageContent: every font/style/valign, long words, rules, images, bar, both rotations, real reader font + kept planes = glass |
 | `gray_page_test.cpp` | `DrawBuffer` + `GrayPage` on a simulated controller (`gray_sim.h`, OTP + Turn semantics, queued windows applied late): random turns / OTP screens / repeats from a garbage glass; glass = intent after every update (handoff), no white/gray re-driven, unchanged page sends nothing (dirty strips) |
 | `lut_test.cpp` | `panel_lut.h`: 105-byte layout, HOLD idle, temperature bands + hysteresis + clamp, vendor voltages |
