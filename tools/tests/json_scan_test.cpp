@@ -7,7 +7,7 @@
 // scanning" section (find_key_, parse_string_array_, append_escaped_) is
 // extracted by line range. Re-extract if it moves:
 //
-//   sed -n '191,246p' platforms/esp32/wifi_sync.h > tools/tests/frag.inc
+//   sed -n '200,255p' platforms/esp32/wifi_sync.h > tools/tests/frag.inc
 //
 // Run:
 //   nix-shell -p gcc --run \

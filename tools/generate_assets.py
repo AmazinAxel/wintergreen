@@ -18,23 +18,38 @@ Import("env")
 
 import os
 import struct
-import subprocess
 import sys
 import zlib
 
 PROJECT_DIR = env.subst("$PROJECT_DIR")
 BUILD_DIR = env.subst("$BUILD_DIR")
 
-# Must match platforms/esp32/default_16MB.csv.
-PARTITIONS = {
-    "font": (0xC90000, 0x200000),
-    "sleep": (0xE90000, 0x020000),
-}
-
 
 def _fail(msg):
     sys.stderr.write("[assets] ERROR: %s\n" % msg)
     env.Exit(1)
+
+
+def _partitions(names):
+    """(offset, size) of each named partition, from the partition table itself,
+    so the flash offsets live in one place."""
+    path = os.path.join(PROJECT_DIR, "platforms", "esp32", "default_16MB.csv")
+    found = {}
+    with open(path) as f:
+        for line in f:
+            cols = [c.strip() for c in line.split("#", 1)[0].split(",")]
+            if len(cols) >= 5 and cols[0] in names:
+                try:
+                    found[cols[0]] = (int(cols[3], 0), int(cols[4], 0))
+                except ValueError:
+                    _fail("%s: offset/size of %s must be plain numbers" % (path, cols[0]))
+    for name in names:
+        if name not in found:
+            _fail("no %s partition in %s" % (name, path))
+    return found
+
+
+PARTITIONS = _partitions(("font", "sleep"))
 
 
 def _write_if_changed(path, data):
