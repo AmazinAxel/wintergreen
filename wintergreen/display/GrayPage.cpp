@@ -18,30 +18,69 @@ constexpr int kPhysH = DisplayFrame::kPhysicalHeight;
 constexpr int kOffX = DisplayFrame::kPanelOffsetX;
 constexpr size_t kStripBytes = static_cast<size_t>(GrayPage::kStripRows) * kStride;
 static_assert(GrayPage::kStrips * GrayPage::kStripRows == kPhysH, "strips tile the panel");
+// Word access to the strip buffers and the planes (scalar 32-bit: the C3 has no
+// SIMD, and byte loops cost one load per pixel byte). Every buffer is malloc'd
+// (4-byte aligned on the device's heap and the host's) and strips start at
+// multiples of kStripBytes, a multiple of 4. may_alias: they are uint8_t
+// arrays everywhere else.
+typedef uint32_t __attribute__((may_alias)) W32;
+static_assert(kStripBytes % 4 == 0, "strips are whole words");
+constexpr size_t kStripWords = kStripBytes / 4;
 
-// OR source bits [lo, hi) of an MSB-first packed run into `row` at bit bit0 + i.
-// `inv`: the source stores ink as 0 (1-bit images). Callers clip [lo, hi) so
-// every landing bit is inside the row; a byte is only touched when bits land in
-// it, so the bytes either side of a clipped edge are never read or written.
-inline void or_bits_(uint8_t* row, const uint8_t* s, int lo, int hi, int bit0, bool inv) {
-  for (int j = lo >> 3; j <= (hi - 1) >> 3; ++j) {
-    const int a = std::max(lo, 8 * j) - 8 * j;
-    const int b = std::min(hi, 8 * j + 8) - 8 * j;
-    const auto mask = static_cast<uint8_t>((0xFFu >> a) & (0xFFu << (8 - b)));
-    const auto v = static_cast<uint8_t>((inv ? ~s[j] : s[j]) & mask);
-    if (!v)
-      continue;
-    const int start = bit0 + 8 * j;
-    const int d = start >> 3;
-    const int sh = start & 7;
-    const auto h8 = static_cast<uint8_t>(v >> sh);
-    if (h8)
-      row[d] |= h8;
-    if (sh) {
-      const auto l8 = static_cast<uint8_t>(v << (8 - sh));
-      if (l8)
-        row[d + 1] |= l8;
+template <bool Inv>
+inline uint8_t src_(const uint8_t* s, int j) {
+  return Inv ? static_cast<uint8_t>(~s[j]) : s[j];
+}
+
+// OR source bits [lo, hi) of two MSB-first packed runs (the hi and lo planes'
+// sources) into two rows at bit bit0 + i. `Inv`: the source stores ink as 0
+// (1-bit images; one source for both planes). Callers clip [lo, hi) so every
+// landing bit is inside the row. Both planes in one pass, only the first and
+// last source bytes masked, each destination byte written once (the previous
+// source byte's carry joins the next); the bytes either side of the run are
+// only touched when bits land in them, so a clipped edge never reads or writes
+// past the row.
+template <bool Inv>
+inline void or_bits2_(uint8_t* row_h, uint8_t* row_l, const uint8_t* src_h, const uint8_t* src_l, int lo, int hi,
+                      int bit0) {
+  const int j0 = lo >> 3, j1 = (hi - 1) >> 3;
+  const int sh = bit0 & 7;
+  int d = (bit0 >> 3) + j0;  // floor: bit0 may be negative (clipped image)
+  const auto m0 = static_cast<uint8_t>(0xFFu >> (lo & 7));
+  const auto m1 = static_cast<uint8_t>(0xFFu << (7 - ((hi - 1) & 7)));
+  if (j0 == j1) {
+    const auto m = static_cast<uint8_t>(m0 & m1);
+    const unsigned vh = src_<Inv>(src_h, j0) & m, vl = src_<Inv>(src_l, j0) & m;
+    if (static_cast<uint8_t>(m >> sh)) {
+      row_h[d] |= static_cast<uint8_t>(vh >> sh);
+      row_l[d] |= static_cast<uint8_t>(vl >> sh);
     }
+    if (sh && static_cast<uint8_t>(m << (8 - sh))) {
+      row_h[d + 1] |= static_cast<uint8_t>(vh << (8 - sh));
+      row_l[d + 1] |= static_cast<uint8_t>(vl << (8 - sh));
+    }
+    return;
+  }
+  unsigned ph = src_<Inv>(src_h, j0) & m0, pl = src_<Inv>(src_l, j0) & m0;
+  if (static_cast<uint8_t>(m0 >> sh)) {
+    row_h[d] |= static_cast<uint8_t>(ph >> sh);
+    row_l[d] |= static_cast<uint8_t>(pl >> sh);
+  }
+  for (int j = j0 + 1; j < j1; ++j) {
+    const unsigned vh = src_<Inv>(src_h, j), vl = src_<Inv>(src_l, j);
+    ++d;
+    row_h[d] |= static_cast<uint8_t>((ph << (8 - sh)) | (vh >> sh));
+    row_l[d] |= static_cast<uint8_t>((pl << (8 - sh)) | (vl >> sh));
+    ph = vh;
+    pl = vl;
+  }
+  const unsigned vh = src_<Inv>(src_h, j1) & m1, vl = src_<Inv>(src_l, j1) & m1;
+  ++d;
+  row_h[d] |= static_cast<uint8_t>((ph << (8 - sh)) | (vh >> sh));
+  row_l[d] |= static_cast<uint8_t>((pl << (8 - sh)) | (vl >> sh));
+  if (sh && static_cast<uint8_t>(m1 << (8 - sh))) {
+    row_h[d + 1] |= static_cast<uint8_t>(vh << (8 - sh));
+    row_l[d + 1] |= static_cast<uint8_t>(vl << (8 - sh));
   }
 }
 
@@ -106,10 +145,9 @@ void glyph_(const Strip& s, Rotation rot, const GlyphData& g, int gx, int gy) {
     if (r_lo >= r_hi || c_lo >= c_hi)
       return;
     const uint8_t* lo_plane = g.bits + static_cast<size_t>(rb) * h;
-    for (int r = r_lo; r < r_hi; ++r) {
-      or_bits_(s.row(s.hi, gy + r), g.bits + static_cast<size_t>(r) * rb, c_lo, c_hi, gx + kOffX, false);
-      or_bits_(s.row(s.lo, gy + r), lo_plane + static_cast<size_t>(r) * rb, c_lo, c_hi, gx + kOffX, false);
-    }
+    for (int r = r_lo; r < r_hi; ++r)
+      or_bits2_<false>(s.row(s.hi, gy + r), s.row(s.lo, gy + r), g.bits + static_cast<size_t>(r) * rb,
+                       lo_plane + static_cast<size_t>(r) * rb, c_lo, c_hi, gx + kOffX);
     return;
   }
   // Portrait: logical column gx + c is physical row kPhysH - 1 - gx - c, its
@@ -125,8 +163,8 @@ void glyph_(const Strip& s, Rotation rot, const GlyphData& g, int gx, int gy) {
   const uint8_t* lo_cols = g.cols + static_cast<size_t>(cs) * w;
   for (int c = c_lo; c < c_hi; ++c) {
     const int pr = kPhysH - 1 - gx - c;
-    or_bits_(s.row(s.hi, pr), g.cols + static_cast<size_t>(c) * cs, r_lo, r_hi, gy + kOffX, false);
-    or_bits_(s.row(s.lo, pr), lo_cols + static_cast<size_t>(c) * cs, r_lo, r_hi, gy + kOffX, false);
+    or_bits2_<false>(s.row(s.hi, pr), s.row(s.lo, pr), g.cols + static_cast<size_t>(c) * cs,
+                     lo_cols + static_cast<size_t>(c) * cs, r_lo, r_hi, gy + kOffX);
   }
 }
 
@@ -195,8 +233,8 @@ void image_(const Strip& s, Rotation rot, const WgbImage& img, GrayImageSource& 
       return;
     for (int r = r_lo; r < r_hi; ++r) {
       const uint8_t* row = buf + static_cast<size_t>(r - r_lo) * rb;
-      or_bits_(s.row(s.hi, img.y + r - first), row, c_lo, c_hi, img.x + kOffX, true);
-      or_bits_(s.row(s.lo, img.y + r - first), row, c_lo, c_hi, img.x + kOffX, true);
+      or_bits2_<true>(s.row(s.hi, img.y + r - first), s.row(s.lo, img.y + r - first), row, row, c_lo, c_hi,
+                      img.x + kOffX);
     }
     return;
   }
@@ -211,8 +249,7 @@ void image_(const Strip& s, Rotation rot, const WgbImage& img, GrayImageSource& 
   for (int c = c_lo; c < c_hi; ++c) {
     const uint8_t* col = buf + static_cast<size_t>(c - c_lo) * cs;
     const int pr = kPhysH - 1 - img.x - c;
-    or_bits_(s.row(s.hi, pr), col, r_lo, r_hi, bit0, true);
-    or_bits_(s.row(s.lo, pr), col, r_lo, r_hi, bit0, true);
+    or_bits2_<true>(s.row(s.hi, pr), s.row(s.lo, pr), col, col, r_lo, r_hi, bit0);
   }
 }
 
@@ -353,26 +390,40 @@ void GrayPage::show(IDisplay& d, uint8_t* hi, uint8_t* lo) {
     uint8_t* bw = send_[pair][0];
     uint8_t* red = send_[pair][1];
     d.await_strip_slot();  // this pair's previous window has gone out
-    uint8_t any = 0;
-    for (size_t i = 0; i < kStripBytes; ++i) {
-      uint8_t d0 = 0xFF;
-      if (from_planes)
-        d0 = static_cast<uint8_t>((hi[at + i] ^ new_hi_[i]) | (lo[at + i] ^ new_lo_[i]));
-      else if (old == Glass::Frame)  // 1-bit frame, set = white: black is both planes
-        d0 = static_cast<uint8_t>((~hi[at + i] ^ new_hi_[i]) | (~hi[at + i] ^ new_lo_[i]));
-      red[i] = d0;
+    W32* r32 = reinterpret_cast<W32*>(red);
+    W32* b32 = reinterpret_cast<W32*>(bw);
+    const W32* nh32 = reinterpret_cast<const W32*>(new_hi_);
+    const W32* nl32 = reinterpret_cast<const W32*>(new_lo_);
+    W32* h32 = reinterpret_cast<W32*>(hi + at);
+    W32* l32 = lo ? reinterpret_cast<W32*>(lo + at) : nullptr;
+    // RED = changed & hi, BW = changed & (white | black): black re-driven
+    // across a strip that changed (with no change the slots are not sent, or
+    // cleared below). From the planes, the new levels go back in the same pass.
+    uint32_t any = 0;
+    auto slots = [&](size_t i, uint32_t d0) {
+      const uint32_t nh = nh32[i], nl = nl32[i];
+      const uint32_t changed = d0 | nl;
+      r32[i] = changed & nh;
+      b32[i] = changed & (~nh | nl);
       any |= d0;
-    }
-    if (any) {
-      // RED = changed & hi, BW = changed & (white | black); black re-driven
-      // across a strip that changed.
-      for (size_t i = 0; i < kStripBytes; ++i) {
-        const uint8_t nh = new_hi_[i], nl = new_lo_[i];
-        const auto changed = static_cast<uint8_t>(red[i] | nl);
-        red[i] = static_cast<uint8_t>(changed & nh);
-        bw[i] = static_cast<uint8_t>(changed & (~nh | nl));
+    };
+    if (from_planes) {
+      for (size_t i = 0; i < kStripWords; ++i) {
+        const uint32_t nh = nh32[i], nl = nl32[i];
+        slots(i, (h32[i] ^ nh) | (l32[i] ^ nl));
+        h32[i] = nh;
+        l32[i] = nl;
       }
-    } else if (dirty_[k]) {
+    } else if (old == Glass::Frame) {  // 1-bit frame, set = white: black is both planes
+      for (size_t i = 0; i < kStripWords; ++i) {
+        const uint32_t f = ~h32[i];
+        slots(i, (f ^ nh32[i]) | (f ^ nl32[i]));
+      }
+    } else {
+      for (size_t i = 0; i < kStripWords; ++i)
+        slots(i, 0xFFFFFFFFu);
+    }
+    if (!any && dirty_[k]) {
       std::memset(red, 0, kStripBytes);  // back to HOLD
       std::memset(bw, 0, kStripBytes);
     }
@@ -382,10 +433,11 @@ void GrayPage::show(IDisplay& d, uint8_t* hi, uint8_t* lo) {
       fired = fired || any;
       dirty_[k] = any != 0;
     }
-    // The glass's new levels, kept as the planes.
-    std::memcpy(hi + at, new_hi_, kStripBytes);
-    if (lo)
-      std::memcpy(lo + at, new_lo_, kStripBytes);
+    if (!from_planes) {  // the glass's new levels, kept as the planes
+      std::memcpy(hi + at, new_hi_, kStripBytes);
+      if (lo)
+        std::memcpy(lo + at, new_lo_, kStripBytes);
+    }
   }
   if (fired)
     d.gray_fire();
@@ -418,11 +470,16 @@ void GrayPage::handoff(IDisplay& d, const uint8_t* new_frame) {
     d.await_strip_slot();
     // RED = the old frame as the OTP waveform reads it (set = white). Gray and
     // unknown pixels take the opposite of the new pixel, so they are driven.
-    const uint8_t* f = new_frame + static_cast<size_t>(r0) * kStride;
-    for (size_t i = 0; i < kStripBytes; ++i) {
-      const auto white = static_cast<uint8_t>(~new_hi_[i] & ~unk[i]);
-      const auto unsure = static_cast<uint8_t>((new_hi_[i] & ~new_lo_[i]) | unk[i]);
-      red[i] = static_cast<uint8_t>(white | (unsure & ~f[i]));
+    const W32* f = reinterpret_cast<const W32*>(new_frame + static_cast<size_t>(r0) * kStride);
+    const W32* nh32 = reinterpret_cast<const W32*>(new_hi_);
+    const W32* nl32 = reinterpret_cast<const W32*>(new_lo_);
+    const W32* u32 = reinterpret_cast<const W32*>(unk);
+    W32* r32 = reinterpret_cast<W32*>(red);
+    for (size_t i = 0; i < kStripWords; ++i) {
+      const uint32_t nh = nh32[i], u = u32[i];
+      const uint32_t white = ~nh & ~u;
+      const uint32_t unsure = (nh & ~nl32[i]) | u;
+      r32[i] = white | (unsure & ~f[i]);
     }
     d.write_window(r0, kStripRows, nullptr, red);
     pair ^= 1;

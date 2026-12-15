@@ -118,15 +118,16 @@ bool WgbReader::chapter_pages(uint8_t layout, std::vector<uint32_t>& out) {
     return f_ != nullptr;
   if (fseek(f_, static_cast<long>(layout_base_(layout)), SEEK_SET) != 0)
     return false;
+  // One read of the whole table into the vector's own storage, then each entry
+  // decoded in place (entry i is read whole before it is written over).
   out.resize(header_.chapter_count);
-  for (uint16_t i = 0; i < header_.chapter_count; ++i) {
-    uint8_t b[4];
-    if (!read_bytes(b, sizeof(b))) {
-      out.clear();
-      return false;
-    }
-    out[i] = wgb_read_u32(b);
+  auto* b = reinterpret_cast<uint8_t*>(out.data());
+  if (!read_bytes(b, out.size() * 4u)) {
+    out.clear();
+    return false;
   }
+  for (size_t i = 0; i < out.size(); ++i)
+    out[i] = wgb_read_u32(b + 4 * i);
   return true;
 }
 

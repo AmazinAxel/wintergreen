@@ -134,13 +134,15 @@ class GrayPage {
 
   // A page's items, decoded once per update rather than once per strip (each
   // strip used to re-parse the whole list, every word of every line).
+  // tag says which member is live; 20 bytes on the device (was 28).
   struct Item {
-    WgbLine line;
     union {
+      WgbLine line;
       WgbRule rule;
       WgbImage img;
     };
     uint8_t tag;
+    Item() : line() {}
   };
   static constexpr int kMaxItems = 64;  // a page past this is parsed per strip
   Item* items_;
