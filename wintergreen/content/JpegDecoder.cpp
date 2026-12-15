@@ -524,7 +524,7 @@ class BitReader {
   // Peek n bits (msb-first) without consuming.
   uint32_t peek(uint8_t n) {
     ensure(n);
-    return buf_ >> (32 - n);
+    return static_cast<uint32_t>(buf_ >> (64 - n));
   }
 
   // Consume n bits.
@@ -538,7 +538,7 @@ class BitReader {
     if (n == 0)
       return 0;
     ensure(n);
-    uint32_t val = buf_ >> (32 - n);
+    uint32_t val = static_cast<uint32_t>(buf_ >> (64 - n));
     drop(n);
     return val;
   }
@@ -573,10 +573,10 @@ class BitReader {
 
  private:
   ZipEntryInput& src_;
-  uint8_t cache_[512] = {};
+  uint8_t cache_[4096] = {};
   size_t cache_pos_ = 0;
   size_t cache_len_ = 0;
-  uint32_t buf_ = 0;
+  uint64_t buf_ = 0;  // msb-first, avail_ valid bits
   uint8_t avail_ = 0;
   uint8_t stashed_marker_ = 0;  // non-zero after hitting a marker in stream
   bool error_ = false;
@@ -616,9 +616,17 @@ class BitReader {
   }
 
   void ensure(uint8_t n) {
+    if (avail_ >= n)
+      return;
+    // Fast: plain bytes already in the cache, up to a full buffer. Reads only
+    // bytes that exist, so EOF/markers still surface exactly when needed.
+    while (avail_ <= 56 && cache_pos_ < cache_len_ && !stashed_marker_ && cache_[cache_pos_] != 0xFF) {
+      buf_ |= static_cast<uint64_t>(cache_[cache_pos_++]) << (56 - avail_);
+      avail_ = static_cast<uint8_t>(avail_ + 8);
+    }
     while (avail_ < n) {
       uint8_t b = next_byte();
-      buf_ |= static_cast<uint32_t>(b) << (24 - avail_);
+      buf_ |= static_cast<uint64_t>(b) << (56 - avail_);
       avail_ = static_cast<uint8_t>(avail_ + 8);
     }
   }

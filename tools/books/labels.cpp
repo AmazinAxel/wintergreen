@@ -1,6 +1,7 @@
 #include "labels.h"
 
-#include <regex>
+#include <initializer_list>
+#include <string_view>
 #include <vector>
 
 #include "wintergreen/content/HtmlEntities.h"
@@ -81,27 +82,89 @@ std::string ascii_quotes(std::string_view s) {
   return out;
 }
 
-const std::regex& re(const char* pattern) {
-  // Patterns here are few and fixed; compile each once.
-  static std::vector<std::pair<const char*, std::regex>> cache;
-  for (auto& [p, r] : cache)
-    if (p == pattern)
-      return r;
-  cache.emplace_back(pattern, std::regex(pattern, std::regex::ECMAScript | std::regex::icase));
-  return cache.back().second;
+// Matchers for chapter labels: ASCII case-insensitive, anchored at the start.
+// Hand-written (std::regex cost ~5 s of compile per translation unit).
+char ascii_lower(char c) {
+  return c >= 'A' && c <= 'Z' ? char(c + 0x20) : c;
 }
 
-constexpr const char* kMatter =
-    "^(cover$|title( page)?$|half[- ]title|copyright|(table of )?contents$|dedication|epigraph|acknowledg|"
-    "about the|also by|by the same|other (books|titles)|praise|newsletter|sign up|join |excerpt|preview|"
-    "sneak peek|bonus|index$|notes$|endnotes|glossary|bibliography|references$|maps?$|map of|"
-    "cast of characters|dramatis|foreword|preface|introduction|prologue|epilogue|afterword|postscript|"
-    "coda$|interlude|appendix|author.?s note|a note on|translator|editor.?s note|"
-    "(part|book|volume|letter|section|act|scene|canto)\\s+[^\\s:.]+([:.]|$)|.*project gutenberg)";
-constexpr const char* kJunk =
-    "^(cover$|title( page)?$|half[- ]title|copyright|(table of )?contents$|also by|by the same|"
-    "other (books|titles)|praise|newsletter|sign up|join |excerpt|preview|sneak peek|bonus|"
-    "about the publisher|index$|.*project gutenberg)";
+// s starts with p (p lowercase ASCII); returns the rest or npos.
+size_t after(std::string_view s, std::string_view p, size_t at = 0) {
+  if (s.size() - at < p.size())
+    return std::string_view::npos;
+  for (size_t i = 0; i < p.size(); ++i)
+    if (ascii_lower(s[at + i]) != p[i])
+      return std::string_view::npos;
+  return at + p.size();
+}
+
+bool starts(std::string_view s, std::string_view p) {
+  return after(s, p) != std::string_view::npos;
+}
+
+bool equals(std::string_view s, std::string_view p) {
+  return after(s, p) == s.size();
+}
+
+bool any_starts(std::string_view s, std::initializer_list<std::string_view> ps) {
+  for (auto p : ps)
+    if (starts(s, p))
+      return true;
+  return false;
+}
+
+bool any_equals(std::string_view s, std::initializer_list<std::string_view> ps) {
+  for (auto p : ps)
+    if (equals(s, p))
+      return true;
+  return false;
+}
+
+bool contains(std::string_view s, std::string_view p) {
+  for (size_t i = 0; i + p.size() <= s.size(); ++i)
+    if (after(s, p, i) != std::string_view::npos)
+      return true;
+  return false;
+}
+
+// "author.?s note": word, at most one any char, "s note".
+bool possessive_note(std::string_view s, std::string_view word) {
+  const size_t a = after(s, word);
+  if (a == std::string_view::npos)
+    return false;
+  return after(s, "s note", a) != std::string_view::npos ||
+         (a < s.size() && after(s, "s note", a + 1) != std::string_view::npos);
+}
+
+// "(part|book|...)\s+[^\s:.]+([:.]|$)".
+bool numbered_division(std::string_view s) {
+  for (std::string_view w : {"part", "book", "volume", "letter", "section", "act", "scene", "canto"}) {
+    size_t i = after(s, w);
+    if (i == std::string_view::npos || i == s.size() || !is_space(s[i]))
+      continue;
+    while (i < s.size() && is_space(s[i]))
+      ++i;
+    const size_t start = i;
+    while (i < s.size() && !is_space(s[i]) && s[i] != ':' && s[i] != '.')
+      ++i;
+    if (i > start && (i == s.size() || s[i] == ':' || s[i] == '.'))
+      return true;
+  }
+  return false;
+}
+
+bool is_contents_ascii(std::string_view s) {
+  return any_equals(s, {"contents", "table of contents"});
+}
+
+// Shared by matter and junk.
+bool junk_ascii(std::string_view s) {
+  return any_equals(s, {"cover", "title", "title page", "index"}) || is_contents_ascii(s) ||
+         any_starts(s, {"half-title", "half title", "copyright", "also by", "by the same", "other books",
+                        "other titles", "praise", "newsletter", "sign up", "join ", "excerpt", "preview",
+                        "sneak peek", "bonus"}) ||
+         contains(s, "project gutenberg");
+}
 
 }  // namespace
 
@@ -123,17 +186,22 @@ std::string tidy(std::string_view in) {
 
 bool is_matter(std::string_view label) {
   const std::string s = ascii_quotes(label);
-  return std::regex_search(s, re(kMatter));
+  return junk_ascii(s) ||
+         any_equals(s, {"notes", "references", "map", "maps", "coda"}) ||
+         any_starts(s, {"dedication", "epigraph", "acknowledg", "about the", "endnotes", "glossary",
+                        "bibliography", "map of", "cast of characters", "dramatis", "foreword", "preface",
+                        "introduction", "prologue", "epilogue", "afterword", "postscript", "interlude",
+                        "appendix", "a note on", "translator"}) ||
+         possessive_note(s, "author") || possessive_note(s, "editor") || numbered_division(s);
 }
 
 bool is_junk(std::string_view label) {
   const std::string s = ascii_quotes(label);
-  return std::regex_search(s, re(kJunk));
+  return junk_ascii(s) || starts(s, "about the publisher");
 }
 
 bool is_contents(std::string_view label) {
-  const std::string s(label);
-  return std::regex_search(s, re("^(table of )?contents$"));
+  return is_contents_ascii(label);
 }
 
 std::string key(std::string_view s) {

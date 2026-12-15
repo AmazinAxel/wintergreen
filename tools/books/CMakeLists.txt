@@ -6,6 +6,15 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
+# LTO for the shipped tool only (-3 to -5% bake instructions, same output);
+# the sanitized test build pulls this file in as a subdirectory and skips it.
+# Fat objects, not CMake IPO: nixpkgs gcc has no gcc-ar, so check_ipo_supported
+# says no; plain ar indexes fat objects and the linker still runs LTO.
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU"
+   AND CMAKE_BUILD_TYPE STREQUAL "Release")
+  add_compile_options(-flto=auto -ffat-lto-objects)
+  add_link_options(-flto=auto)
+endif()
 
 get_filename_component(REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
 set(LIB ${REPO_ROOT}/wintergreen)

@@ -25,7 +25,6 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
-#include <regex>
 #include <string>
 #include <vector>
 
@@ -313,7 +312,6 @@ std::unique_ptr<Review> review(const fs::path& epub, const std::string& reviewed
   r.propose_chapters();
   for (const auto& n : r.notes)
     std::printf("  note: %s\n", n.c_str());
-  static const std::regex range_re(R"(^(\d+)(?:-(\d+))?$)");
   for (;;) {
     print_chapters(r);
     const std::string cmd = edit_line("chapters (N or N-M toggles, reset re-proposes, enter done) ", "");
@@ -325,16 +323,22 @@ std::unique_ptr<Review> review(const fs::path& epub, const std::string& reviewed
     }
     if (cmd.empty())
       break;
-    std::smatch m;
     size_t p = 0;
     while (p < cmd.size()) {
       const size_t q = std::min(cmd.find(' ', p), cmd.size());
       const std::string tok = cmd.substr(p, q - p);
       p = q + 1;
-      if (!std::regex_match(tok, m, range_re))
+      // N or N-M, digits only.
+      const size_t dash = tok.find('-');
+      const std::string sa = tok.substr(0, dash);
+      const std::string sb = dash == std::string::npos ? sa : tok.substr(dash + 1);
+      const auto digits = [](const std::string& d) {
+        return !d.empty() && std::all_of(d.begin(), d.end(), [](char c) { return c >= '0' && c <= '9'; });
+      };
+      if (!digits(sa) || !digits(sb))
         continue;
-      const size_t a = std::strtoul(m.str(1).c_str(), nullptr, 10);
-      const size_t b = m[2].matched ? std::strtoul(m.str(2).c_str(), nullptr, 10) : a;
+      const size_t a = std::strtoul(sa.c_str(), nullptr, 10);
+      const size_t b = std::strtoul(sb.c_str(), nullptr, 10);
       for (size_t k = a; k <= b && k <= r.chapters.size(); ++k)
         if (k >= 1)
           r.chapters[k - 1].keep = !r.chapters[k - 1].keep;
