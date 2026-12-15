@@ -82,22 +82,11 @@ class Epub {
  public:
   Epub() = default;
 
-  // Set CSS unit conversion config (call before open()).
-  void set_css_config(const CssConfig& config) {
-    css_config_ = config;
-  }
-
   // Open an EPUB file. work_buf (~45KB) and xml_buf (~4KB) are used during
-  // OPF/NCX parsing. Caller must provide both; allocate them before calling.
-  // If parse_css_ncx is false, skips extracting CSS and parsing NCX (fast for indexing).
-  EpubError open(IZipFile& file, uint8_t* work_buf, uint8_t* xml_buf, bool parse_css_ncx = true);
+  // OPF parsing. Caller must provide both; allocate them before calling.
+  EpubError open(IZipFile& file, uint8_t* work_buf, uint8_t* xml_buf);
 
-  // Lightweight open: only parses the ZIP central directory.
-  // No OPF/NCX/CSS parsing — only zip().entry() is available afterwards.
-  // Sufficient for image decode operations.
-  EpubError open_zip_only(IZipFile& file);
-
-  // Release all parsed data (ZIP entries, spine, stylesheet, TOC, metadata).
+  // Release all parsed data (ZIP entries, spine, stylesheets, metadata).
   void close();
 
   // Number of chapters (spine items).
@@ -113,14 +102,6 @@ class Epub {
   // Access metadata.
   const EpubMetadata& metadata() const {
     return metadata_;
-  }
-
-  // Access TOC.
-  const TableOfContents& toc() const {
-    return toc_;
-  }
-  TableOfContents& toc() {
-    return toc_;
   }
 
   // Access the zip reader (for image extraction etc)
@@ -143,16 +124,15 @@ class Epub {
   std::string root_dir_;  // e.g. "OEBPS/"
   EpubMetadata metadata_;
   std::vector<SpineItem> spine_;
-  TableOfContents toc_;
   CssConfig css_config_;
   mutable CssCache css_cache_;
+  mutable std::vector<uint8_t> css_work_;  // extracts stylesheets while a chapter streams
   int cover_idx_ = -1;
 
   // Internal parsing steps
   EpubError parse_container(IZipFile& file, std::string& rootfile_path, uint8_t* work_buf, size_t work_buf_size,
                             uint8_t* xml_buf, size_t xml_buf_size);
-  EpubError parse_opf(IZipFile& file, const std::string& opf_path, uint8_t* work_buf, uint8_t* xml_buf,
-                      bool parse_css_ncx);
+  EpubError parse_opf(IZipFile& file, const std::string& opf_path, uint8_t* work_buf, uint8_t* xml_buf);
 };
 
 }  // namespace wintergreen

@@ -9,8 +9,8 @@
 //
 // Supported colour types: greyscale (1/2/4/8/16 bpp), RGB (8/16),
 // palette (1/2/4/8), grey+alpha (8/16), RGBA (8/16).
-// Interlaced (Adam7) images: only pass 1 is decoded (blocky but streaming,
-// no full-image buffer required).
+// Interlaced (Adam7) images: all seven passes, Bayer-dithered straight into
+// the output bitmap (no error rows: pixels arrive out of order).
 //
 // Peak heap ≈ 7 KB (tinfl_decompressor) + 32 KB (LZ dict) + scanline buffers
 // + output bitmap.
@@ -356,7 +356,6 @@ static void dither_row_png(const uint8_t* src_row, const PngHeader& hdr, const u
 
 ImageError decode_png_from_entry(IZipFile& file, const ZipEntry& entry, uint16_t max_w, uint16_t max_h,
                                  DecodedImage& out, uint8_t* work_buf, size_t work_buf_size, bool scale_to_fill,
-                                 ImageRowSink* sink, ImagePixelSink* pixel_sink,
                                  ToneLut tone_lut, ToneHistogram* tone_hist) {
   // If no work_buf, allocate one
   std::unique_ptr<uint8_t[]> owned_work;
@@ -517,13 +516,8 @@ ImageError decode_png_from_entry(IZipFile& file, const ZipEntry& entry, uint16_t
   uint32_t out_stride = (out_w + 7) / 8;
 
   // ---- Adam7 interlaced path ----
-  // Decodes all 7 passes in a single IDAT stream pass.  Each decoded pixel is
-  // written immediately via pixel_sink (random-access).  No output buffer is
-  // allocated — memory cost is 2 scanlines + 32 KB LZ dict, same as the
-  // non-interlaced path.
-  //
-  // If pixel_sink is null we fall back to allocating an output buffer and
-  // emitting rows at the end (or using row_sink if provided).
+  // Decodes all 7 passes in a single IDAT stream pass, each decoded pixel
+  // written straight into the output bitmap.
   if (interlace == 1) {
     // Adam7 pass parameters (XStart, YStart, XDelta, YDelta)
     static const uint8_t kA7XS[7] = {0, 4, 0, 2, 0, 1, 0};
@@ -539,14 +533,10 @@ ImageError decode_png_from_entry(IZipFile& file, const ZipEntry& entry, uint16_t
         {240, 112, 208, 80 }
     };
 
-    // --- fallback: no pixel_sink → allocate full output buffer ---
-    std::unique_ptr<uint8_t[]> a7_out;
-    if (!pixel_sink) {
-      a7_out.reset(new (std::nothrow) uint8_t[out_stride * out_h]);
-      if (!a7_out)
-        return ImageError::ReadError;
-      std::fill(a7_out.get(), a7_out.get() + out_stride * out_h, uint8_t(0xFF));
-    }
+    std::unique_ptr<uint8_t[]> a7_out(new (std::nothrow) uint8_t[out_stride * out_h]);
+    if (!a7_out)
+      return ImageError::ReadError;
+    std::fill(a7_out.get(), a7_out.get() + out_stride * out_h, uint8_t(0xFF));
 
     // Scanline buffers sized for the widest pass (pass 7, width = src_width)
     size_t max_scan_bytes = hdr.scanline_bytes();
@@ -662,22 +652,18 @@ ImageError decode_png_from_entry(IZipFile& file, const ZipEntry& entry, uint16_t
           uint32_t oy = src_row_y * out_h / src_h;
 
           if (oy < out_h) {
-            uint8_t* out_row_ptr = a7_out ? a7_out.get() + oy * out_stride : nullptr;
+            uint8_t* out_row_ptr = a7_out.get() + oy * out_stride;
             for (uint32_t pc = 0; pc < pw; ++pc) {
               uint32_t src_x = kA7XS[cur_pass] + pc * kA7XD[cur_pass];
               uint32_t ox = src_x * out_w / src_w;
               if (ox < out_w) {
                 uint8_t g = pixel_to_grey(curr_row_a7.get(), pc, hdr, palette_grey);
                 bool white = g >= kBayer[oy & 3][ox & 3];
-                if (pixel_sink) {
-                  pixel_sink->set_pixel(pixel_sink->ctx, static_cast<uint16_t>(ox), static_cast<uint16_t>(oy), white);
-                } else {
-                  uint8_t bit = static_cast<uint8_t>(0x80u >> (ox & 7));
-                  if (white)
-                    out_row_ptr[ox / 8] |= bit;
-                  else
-                    out_row_ptr[ox / 8] &= static_cast<uint8_t>(~bit);
-                }
+                uint8_t bit = static_cast<uint8_t>(0x80u >> (ox & 7));
+                if (white)
+                  out_row_ptr[ox / 8] |= bit;
+                else
+                  out_row_ptr[ox / 8] &= static_cast<uint8_t>(~bit);
               }
             }
           }
@@ -720,16 +706,7 @@ ImageError decode_png_from_entry(IZipFile& file, const ZipEntry& entry, uint16_t
 
     out.width = static_cast<uint16_t>(out_w);
     out.height = static_cast<uint16_t>(out_h);
-    if (!pixel_sink) {
-      // Emit buffered output via row_sink or store in out.data
-      if (sink) {
-        for (uint32_t ay = 0; ay < out_h; ++ay)
-          sink->emit_row(sink->ctx, static_cast<uint16_t>(ay), a7_out.get() + ay * out_stride,
-                         static_cast<uint16_t>(out_w));
-      } else {
-        out.data.assign(a7_out.get(), a7_out.get() + out_stride * out_h);
-      }
-    }
+    out.data.assign(a7_out.get(), a7_out.get() + out_stride * out_h);
     return ImageError::Ok;
   }
 
@@ -753,10 +730,7 @@ ImageError decode_png_from_entry(IZipFile& file, const ZipEntry& entry, uint16_t
   // Output bitmap
   out.width = static_cast<uint16_t>(out_w);
   out.height = static_cast<uint16_t>(out_h);
-  if (!sink) {
-    out.data.resize(static_cast<size_t>(out_stride) * static_cast<size_t>(out_h));
-    std::fill(out.data.begin(), out.data.end(), uint8_t(0));
-  }
+  out.data.assign(static_cast<size_t>(out_stride) * static_cast<size_t>(out_h), 0);
 
   // tinfl decompressor + 32KB LZ dictionary on heap
   auto decomp_mem = std::unique_ptr<tinfl_decompressor>(new (std::nothrow) tinfl_decompressor{});
@@ -854,16 +828,9 @@ ImageError decode_png_from_entry(IZipFile& file, const ZipEntry& entry, uint16_t
             uint32_t target_src_y = (out_y * y_step) >> 16;
             if (src_y != target_src_y)
               break;
-            if (sink) {
-              uint8_t temp_row[128];  // byte accumulator writes all bytes
-              dither_row_png(curr_row.get(), hdr, palette_grey, x_step, static_cast<int>(out_w), err_cur.get(),
-                             err_nxt.get(), err_nxt2.get(), temp_row, tone_lut, tone_hist);
-              sink->emit_row(sink->ctx, static_cast<uint16_t>(out_y), temp_row, static_cast<uint16_t>(out_w));
-            } else {
-              uint8_t* out_row = out.data.data() + out_y * out_stride;
-              dither_row_png(curr_row.get(), hdr, palette_grey, x_step, static_cast<int>(out_w), err_cur.get(),
-                             err_nxt.get(), err_nxt2.get(), out_row, tone_lut, tone_hist);
-            }
+            uint8_t* out_row = out.data.data() + out_y * out_stride;
+            dither_row_png(curr_row.get(), hdr, palette_grey, x_step, static_cast<int>(out_w), err_cur.get(),
+                           err_nxt.get(), err_nxt2.get(), out_row, tone_lut, tone_hist);
             ++out_y;
             // Rotate three error rows: cur←nxt, nxt←nxt2, nxt2←fresh
             std::swap(err_cur, err_nxt);

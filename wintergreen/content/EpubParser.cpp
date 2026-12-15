@@ -10,6 +10,12 @@
 
 namespace wintergreen {
 
+// std::isspace in the "C" locale (nothing here calls setlocale), inlined: the
+// libc call cost a PLT jump per text byte.
+static inline bool ascii_space(unsigned char c) {
+  return c == ' ' || (c >= '\t' && c <= '\r');
+}
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
@@ -60,8 +66,13 @@ const CssStylesheet* CssCache::get_or_load(IZipFile& file, const ZipReader& zip,
   if (!ze)
     return nullptr;
 
+  // A chapter's ZipEntryInput may be mid-stream on this file (sheets load as
+  // the head is parsed): put the position back so its next read continues.
   std::vector<uint8_t> css_data;
-  if (zip.extract(file, *ze, css_data, work_buf, work_buf_size) != ZipError::Ok)
+  const int64_t resume_pos = file.tell();
+  const ZipError xerr = zip.extract(file, *ze, css_data, work_buf, work_buf_size);
+  file.seek(resume_pos, SEEK_SET);
+  if (xerr != ZipError::Ok)
     return nullptr;
 
   bool over_budget = total_bytes_ + css_data.size() > kMaxCacheBytes;
@@ -111,7 +122,7 @@ struct CssContext {
   CssConfig config;
   const std::string* base_dir;
   uint32_t chapter_start_gen;  // gen snapshot before this chapter's CSS loads — protects those entries
-  uint8_t* work_buf;           // caller's decompression buffer (from framebuffer); nullptr during streaming
+  uint8_t* work_buf;           // decompression buffer for sheets that miss the cache
   size_t work_buf_size;
 };
 
@@ -220,7 +231,6 @@ enum class MediaType : uint8_t {
   Image,
   Xhtml,
   Css,
-  Ncx,
   Unknown,
 };
 
@@ -231,8 +241,6 @@ MediaType parse_media_type(const std::string& s) {
     return MediaType::Xhtml;
   if (s == "text/css")
     return MediaType::Css;
-  if (s == "application/x-dtbncx+xml")
-    return MediaType::Ncx;
   return MediaType::Unknown;
 }
 
@@ -250,34 +258,7 @@ static uint32_t fnv1a(const char* data, size_t len) {
 // sub-parsers. This avoids XmlReader buffer state issues where nested parse
 // functions break on large OPFs (e.g. 77K+ bytes with 500+ manifest items).
 
-// Decode basic HTML entities (used by NCX and OPF parsers)
-
-// Normalize a path by resolving ".." segments (e.g. "OEBPS/ncx/../Text/ch01.xhtml" → "OEBPS/Text/ch01.xhtml").
-static std::string normalize_path(const std::string& path) {
-  std::vector<std::string_view> parts;
-  std::string_view sv(path);
-  size_t start = 0;
-  for (size_t i = 0; i <= sv.size(); ++i) {
-    if (i == sv.size() || sv[i] == '/') {
-      auto seg = sv.substr(start, i - start);
-      if (seg == "..") {
-        if (!parts.empty())
-          parts.pop_back();
-      } else if (!seg.empty() && seg != ".") {
-        parts.push_back(seg);
-      }
-      start = i + 1;
-    }
-  }
-  std::string result;
-  for (size_t i = 0; i < parts.size(); ++i) {
-    if (i)
-      result += '/';
-    result.append(parts[i].data(), parts[i].size());
-  }
-  return result;
-}
-
+// Decode basic HTML entities.
 static std::string decode_entities(const std::string& text) {
   std::string result;
   result.reserve(text.size());
@@ -329,77 +310,7 @@ static std::string normalize_whitespace(const std::string& s) {
   return out;
 }
 
-// Parse NCX table of contents
-static EpubError parse_ncx(IZipFile& file, const ZipReader& zip, const ZipEntry& entry, const std::string& root_dir,
-                           TableOfContents& toc, uint8_t* work_buf, size_t work_buf_size, uint8_t* xml_buf,
-                           size_t xml_buf_size) {
-  ZipEntryInput zip_input;
-  if (zip_input.open(file, entry, work_buf, work_buf_size) != ZipError::Ok)
-    return EpubError::ZipError;
-
-  XmlReader reader;
-  if (reader.open(zip_input, xml_buf, xml_buf_size) != XmlError::Ok)
-    return EpubError::XmlError;
-
-  // Simple NCX parsing: find navPoint → navLabel → text, content[@src]
-  // nav_depth tracks nesting so sub-chapters carry a non-zero depth.
-  std::string current_label;
-  int nav_depth = 0;  // current nesting level (0 = outside any navPoint)
-  bool in_nav_label = false;
-
-  XmlEvent ev;
-  while (reader.next_event(ev) == XmlError::Ok) {
-    if (ev.type == XmlEventType::EndOfFile)
-      break;
-
-    if (ev.type == XmlEventType::StartElement) {
-      if (sv_eq(ev.name, "navPoint")) {
-        ++nav_depth;
-        current_label.clear();
-      } else if (nav_depth > 0 && sv_eq(ev.name, "navLabel")) {
-        in_nav_label = true;
-      } else if (in_nav_label && sv_eq(ev.name, "text")) {
-        XmlEvent text;
-        if (reader.next_event(text) == XmlError::Ok && text.type == XmlEventType::Text) {
-          current_label = normalize_whitespace(decode_entities(sv_to_string(text.content)));
-        }
-      } else if (nav_depth > 0 && sv_eq(ev.name, "content")) {
-        auto src = sv_to_string(ev.attrs.get("src"));
-        if (!src.empty()) {
-          // Separate fragment from path
-          std::string fragment;
-          auto hash = src.find('#');
-          if (hash != std::string::npos) {
-            fragment = src.substr(hash + 1);
-            src = src.substr(0, hash);
-          }
-
-          std::string full_path = normalize_path(root_dir + src);
-          int idx = -1;
-          for (size_t i = 0; i < zip.entry_count(); ++i) {
-            if (zip.entry(i).name == full_path) {
-              idx = static_cast<int>(i);
-              break;
-            }
-          }
-          if (idx >= 0) {
-            uint8_t depth = static_cast<uint8_t>(nav_depth - 1 < 255 ? nav_depth - 1 : 255);
-            toc.add_entry(current_label, static_cast<uint16_t>(idx), depth, fragment);
-          }
-        }
-      }
-    } else if (ev.type == XmlEventType::EndElement) {
-      if (sv_eq(ev.name, "navPoint"))
-        --nav_depth;
-      if (sv_eq(ev.name, "navLabel"))
-        in_nav_label = false;
-    }
-  }
-  return EpubError::Ok;
-}
-
-EpubError Epub::parse_opf(IZipFile& file, const std::string& opf_path, uint8_t* work_buf, uint8_t* xml_buf,
-                          bool parse_css_ncx) {
+EpubError Epub::parse_opf(IZipFile& file, const std::string& opf_path, uint8_t* work_buf, uint8_t* xml_buf) {
   auto* entry = zip_.find(opf_path);
   if (!entry)
     return EpubError::ContentOpfMissing;
@@ -430,9 +341,6 @@ EpubError Epub::parse_opf(IZipFile& file, const std::string& opf_path, uint8_t* 
   int cover_prop_idx = -1;   // properties contains cover-image
   int cover_id_idx = -1;     // manifest id is literally "cover"
   int cover_name_idx = -1;   // href basename starts with "cover"
-  int ncx_file_idx = -1;
-  std::string toc_id_ref;
-  uint32_t ncx_id_hash = 0;
 
   enum class Section { None, Metadata, Manifest, Spine } section = Section::None;
 
@@ -453,7 +361,6 @@ EpubError Epub::parse_opf(IZipFile& file, const std::string& opf_path, uint8_t* 
         continue;
       } else if (sv_eq(ev.name, "spine") || sv_eq(ev.name, "opf:spine")) {
         section = Section::Spine;
-        toc_id_ref = sv_to_string(ev.attrs.get("toc"));
         continue;
       }
 
@@ -505,10 +412,6 @@ EpubError Epub::parse_opf(IZipFile& file, const std::string& opf_path, uint8_t* 
             manifest.push_back({h, static_cast<int16_t>(idx)});
 
             auto mt = parse_media_type(std::string(mt_sv.data, mt_sv.length));
-            if (mt == MediaType::Ncx) {
-              ncx_file_idx = idx;
-              ncx_id_hash = h;
-            }
             // Resolve cover inline (metadata is parsed before manifest)
             if (metadata_.cover_id.has_value() && id.length == metadata_.cover_id->size() &&
                 std::string(id.data, id.length) == *metadata_.cover_id) {
@@ -557,27 +460,6 @@ EpubError Epub::parse_opf(IZipFile& file, const std::string& opf_path, uint8_t* 
   if (cover_idx_ < 0)
     cover_idx_ = cover_prop_idx >= 0 ? cover_prop_idx : (cover_id_idx >= 0 ? cover_id_idx : cover_name_idx);
 
-  if (!toc_id_ref.empty() && ncx_file_idx >= 0) {
-    if (fnv1a(toc_id_ref.data(), toc_id_ref.size()) != ncx_id_hash)
-      ncx_file_idx = -1;
-  }
-
-  manifest.clear();
-  manifest.shrink_to_fit();
-
-  if (!parse_css_ncx)
-    return EpubError::Ok;
-
-  if (ncx_file_idx >= 0) {
-    auto& ncx_entry = zip_.entry(ncx_file_idx);
-    // NCX src paths are relative to the NCX file's directory, not the OPF root.
-    std::string ncx_dir = root_dir_;
-    auto slash = std::string_view(ncx_entry.name).rfind('/');
-    if (slash != std::string_view::npos)
-      ncx_dir = std::string(ncx_entry.name.data(), slash + 1);
-    parse_ncx(file, zip_, ncx_entry, ncx_dir, toc_, work_buf, kWorkBufSize, xml_buf, kXmlBufSize);
-  }
-
   return EpubError::Ok;
 }
 
@@ -592,12 +474,11 @@ void Epub::close() {
   metadata_ = EpubMetadata{};
   spine_.clear();
   spine_.shrink_to_fit();
-  toc_ = TableOfContents{};
   css_cache_.clear();
   cover_idx_ = -1;
 }
 
-EpubError Epub::open(IZipFile& file, uint8_t* work_buf, uint8_t* xml_buf, bool parse_css_ncx) {
+EpubError Epub::open(IZipFile& file, uint8_t* work_buf, uint8_t* xml_buf) {
   close();  // release previous data
   // Pass work_buf for the central-directory bulk read to avoid a heap
   // allocation that may fail on fragmented ESP32 heap (cd_buf ≤ 48 KB fits).
@@ -618,18 +499,11 @@ EpubError Epub::open(IZipFile& file, uint8_t* work_buf, uint8_t* xml_buf, bool p
     root_dir_.clear();
   }
 
-  err = parse_opf(file, rootfile_path, work_buf, xml_buf, parse_css_ncx);
+  err = parse_opf(file, rootfile_path, work_buf, xml_buf);
   if (err != EpubError::Ok) {
     return err;
   }
 
-  return EpubError::Ok;
-}
-
-EpubError Epub::open_zip_only(IZipFile& file) {
-  close();
-  if (zip_.open(file) != ZipError::Ok)
-    return EpubError::ZipError;
   return EpubError::Ok;
 }
 
@@ -726,7 +600,7 @@ class BodyParser {
     if (!pending_list_prefix_.empty()) {
       bool has_nonws = false;
       for (size_t i = 0; i < len; ++i) {
-        if (!std::isspace(static_cast<unsigned char>(text[i]))) {
+        if (!ascii_space(static_cast<unsigned char>(text[i]))) {
           has_nonws = true;
           break;
         }
@@ -803,7 +677,7 @@ class BodyParser {
     // If at start of paragraph, trim leading whitespace
     bool no_runs = runs_.empty();
     if (no_runs && current_run_.empty()) {
-      while (tlen > 0 && std::isspace(static_cast<unsigned char>(*t))) {
+      while (tlen > 0 && ascii_space(static_cast<unsigned char>(*t))) {
         ++t;
         --tlen;
       }
@@ -900,7 +774,7 @@ class BodyParser {
       }
 
       // Normal whitespace
-      if (std::isspace(uc)) {
+      if (ascii_space(uc)) {
         in_space = true;
         ++i;
         continue;
@@ -911,14 +785,26 @@ class BodyParser {
       {
         size_t span_start = i;
         ++i;
+        // A plain byte: not '&', whitespace, or the start of NBSP / BOM.
+        auto plain = [&](size_t k) {
+          unsigned char nc = static_cast<unsigned char>(t[k]);
+          return !(nc == '&' || ascii_space(nc) ||
+                   (nc == 0xC2 && k + 1 < tlen && static_cast<unsigned char>(t[k + 1]) == 0xA0) ||
+                   (nc == 0xEF && k + 2 < tlen && static_cast<unsigned char>(t[k + 1]) == 0xBB &&
+                    static_cast<unsigned char>(t[k + 2]) == 0xBF));
+        };
+        // Without a transform the span also takes each lone ' ' between plain
+        // bytes: collapsing leaves it exactly as it is, one append per span
+        // rather than per word.
+        const bool spans_spaces = text_transform_ == TextTransform::None;
         while (i < tlen) {
-          unsigned char nc = static_cast<unsigned char>(t[i]);
-          if (nc == '&' || std::isspace(nc) ||
-              (nc == 0xC2 && i + 1 < tlen && static_cast<unsigned char>(t[i + 1]) == 0xA0) ||
-              (nc == 0xEF && i + 2 < tlen && static_cast<unsigned char>(t[i + 1]) == 0xBB &&
-               static_cast<unsigned char>(t[i + 2]) == 0xBF))
+          if (plain(i)) {
+            ++i;
+          } else if (spans_spaces && t[i] == ' ' && i + 1 < tlen && plain(i + 1)) {
+            i += 2;
+          } else {
             break;
-          ++i;
+          }
         }
         if (text_transform_ == TextTransform::None) {
           current_run_.append(t + span_start, i - span_start);
@@ -1021,7 +907,7 @@ class BodyParser {
     if (!runs_.empty()) {
       // Trim trailing whitespace from last run
       auto& last = runs_.back();
-      while (!last.text.empty() && std::isspace(static_cast<unsigned char>(last.text.back()))) {
+      while (!last.text.empty() && ascii_space(static_cast<unsigned char>(last.text.back()))) {
         last.text.pop_back();
       }
       TextParagraph tp;
@@ -1206,7 +1092,7 @@ class BodyParser {
   // Ensure a word boundary exists (space separator) without starting a new paragraph.
   // Used for table cells so adjacent <td> content doesn't concatenate.
   void ensure_word_break() {
-    if (!current_run_.empty() && !std::isspace(static_cast<unsigned char>(current_run_.back()))) {
+    if (!current_run_.empty() && !ascii_space(static_cast<unsigned char>(current_run_.back()))) {
       current_run_ += ' ';
     }
     has_trailing_space_ = true;
@@ -1238,9 +1124,9 @@ class BodyParser {
       }
       // If small_caps_ is active, lowercase is a fallback hint we ignore.
     } else if (text_transform_ == TextTransform::Capitalize) {
-      bool after_space = (from == 0) || (from > 0 && std::isspace(static_cast<unsigned char>(s[from - 1])));
+      bool after_space = (from == 0) || (from > 0 && ascii_space(static_cast<unsigned char>(s[from - 1])));
       for (size_t k = from; k < s.size(); ++k) {
-        if (std::isspace(static_cast<unsigned char>(s[k]))) {
+        if (ascii_space(static_cast<unsigned char>(s[k]))) {
           after_space = true;
         } else if (after_space) {
           s[k] = static_cast<char>(std::toupper(static_cast<unsigned char>(s[k])));
@@ -1264,7 +1150,7 @@ class BodyParser {
     } else if (text_transform_ == TextTransform::Capitalize) {
       bool after_space = true;
       for (auto& c : s) {
-        if (std::isspace(static_cast<unsigned char>(c))) {
+        if (ascii_space(static_cast<unsigned char>(c))) {
           after_space = true;
         } else if (after_space) {
           c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
@@ -1824,7 +1710,7 @@ static EpubError parse_xhtml_events(XmlReader& reader, const CssStylesheet* inli
       if (parser.float_depth.has_value() || parser.merge_after_float_) {
         bool all_ws = true;
         for (size_t i = 0; i < ev.content.length; ++i) {
-          if (!std::isspace(static_cast<unsigned char>(ev.content.data[i]))) {
+          if (!ascii_space(static_cast<unsigned char>(ev.content.data[i]))) {
             all_ws = false;
             break;
           }
@@ -1863,7 +1749,7 @@ static EpubError parse_xhtml_events(XmlReader& reader, const CssStylesheet* inli
         const char* rest = d + cp_len;
         bool rest_is_ws = true;
         for (const char* p = rest; p < end; ++p) {
-          if (!std::isspace(static_cast<unsigned char>(*p))) {
+          if (!ascii_space(static_cast<unsigned char>(*p))) {
             rest_is_ws = false;
             break;
           }
@@ -1916,58 +1802,13 @@ EpubError Epub::parse_chapter_streaming(IZipFile& file, size_t index, ParagraphS
   uint8_t* work_ptr = work_buf;
   uint8_t* xml_ptr = xml_buf;
 
-  // --- Pass 1: pre-scan the XHTML head to collect <link rel="stylesheet"> hrefs.
-  // The ZipEntryInput is opened and closed here so that work_ptr is free for
-  // CSS extraction afterwards — the same framebuffer work_buf serves both roles,
-  // just not simultaneously.
-  static constexpr size_t kMaxCssLinks = CssCache::kMaxEntries;
-  static constexpr size_t kMaxPathLen = 128;
-  char css_link_paths[kMaxCssLinks][kMaxPathLen];
-  size_t css_link_lens[kMaxCssLinks] = {};
-  size_t css_link_count = 0;
-
-  {
-    ZipEntryInput zip_scan;
-    if (zip_scan.open(file, entry, work_ptr, kWorkBufSize) == ZipError::Ok) {
-      XmlReader scan_reader;
-      if (scan_reader.open(zip_scan, xml_ptr, kXmlBufSize) == XmlError::Ok) {
-        XmlEvent ev;
-        for (;;) {
-          XmlError xerr = scan_reader.next_event(ev);
-          if (xerr != XmlError::Ok && xerr != XmlError::BufferTooSmall)
-            break;
-          if (ev.type == XmlEventType::EndOfFile)
-            break;
-          if (ev.type == XmlEventType::StartElement) {
-            if (sv_eq(ev.name, "body"))
-              break;
-            if (sv_eq(ev.name, "link") && css_link_count < kMaxCssLinks) {
-              auto rel = ev.attrs.get("rel");
-              auto href = ev.attrs.get("href");
-              if (sv_eq(rel, "stylesheet") && href.length > 0) {
-                std::string path = Epub::resolve_path(base_dir, sv_to_string(href));
-                size_t len = std::min(path.size(), kMaxPathLen - 1);
-                std::memcpy(css_link_paths[css_link_count], path.c_str(), len);
-                css_link_lens[css_link_count] = len;
-                ++css_link_count;
-              }
-            }
-          }
-        }
-      }
-    }
-  }  // zip_scan destroyed → work_ptr is now free
-
-  // Load CSS files using work_buf (free between the two streaming passes).
+  // One pass: <link rel="stylesheet"> sheets load into the cache as the head
+  // is parsed, extracted through css_work_ (host-only code: no framebuffer to
+  // share with the chapter's own stream), so the chapter inflates once.
   uint32_t protect_gen = css_cache_.current_gen();
-  for (size_t i = 0; i < css_link_count; ++i) {
-    std::string path(css_link_paths[i], css_link_lens[i]);
-    css_cache_.get_or_load(file, zip_, path, css_config_, protect_gen, work_ptr, kWorkBufSize);
-  }
+  if (css_work_.size() < kWorkBufSize)
+    css_work_.resize(kWorkBufSize);
 
-  // --- Pass 2: full XHTML streaming parse with CSS already cached.
-  // ZipEntryInput uses work_ptr again; get_or_load calls during the head scan
-  // will be cache hits and never call zip.extract, so no conflict.
   ZipEntryInput zip_input;
   if (zip_input.open(file, entry, work_ptr, kWorkBufSize) != ZipError::Ok)
     return EpubError::ZipError;
@@ -1982,8 +1823,7 @@ EpubError Epub::parse_chapter_streaming(IZipFile& file, size_t index, ParagraphS
     parser.set_id_callback(id_sink, id_sink_ctx);
   parser.reserve_runs(512);
 
-  // work_buf=nullptr: CSS is already cached; any remaining cache miss skips silently.
-  CssContext ctx{&file, &zip_, &css_cache_, css_config_, &base_dir, protect_gen, nullptr, 0};
+  CssContext ctx{&file, &zip_, &css_cache_, css_config_, &base_dir, protect_gen, css_work_.data(), kWorkBufSize};
 
   EpubError err = parse_xhtml_events(reader, nullptr, nullptr, &ctx, base_dir, zip_, parser);
   if (err != EpubError::Ok)

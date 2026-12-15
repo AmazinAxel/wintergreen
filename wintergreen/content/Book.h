@@ -21,35 +21,15 @@ class Book {
     close();
   }
 
-  // Set CSS unit conversion config (call before open()).
-  void set_css_config(const CssConfig& config) {
-    epub_.set_css_config(config);
-  }
-
   // Open an EPUB file. work_buf (~45KB) and xml_buf (~4KB) are forwarded to
   // the EPUB open/parse pipeline. On ESP32 pass DisplayQueue scratch buffers;
   // on desktop/tests pass nullptr to have Book::open allocate them.
-  EpubError open(const char* path, uint8_t* work_buf = nullptr, uint8_t* xml_buf = nullptr, bool parse_css_ncx = true);
-
-  // Lightweight open: only parses the ZIP central directory (no OPF/NCX/CSS).
-  // Sufficient for image decode operations that only need zip entry access.
-  // Uses ~15-20KB less RAM than full open().
-  bool open_zip_only(const char* path);
+  EpubError open(const char* path, uint8_t* work_buf = nullptr, uint8_t* xml_buf = nullptr);
 
   void close(); // release resources
 
-  bool is_open() const {
-    return file_open_;
-  }
-
   const EpubMetadata& metadata() const {
     return epub_.metadata();
-  }
-  const TableOfContents& toc() const {
-    return epub_.toc();
-  }
-  TableOfContents& toc() {
-    return epub_.toc();
   }
 
   size_t chapter_count() const {
@@ -61,26 +41,18 @@ class Book {
   EpubError load_chapter_streaming(size_t index, ParagraphSink sink, void* sink_ctx, uint8_t* work_buf,
                                    uint8_t* xml_buf, IdSink id_sink = nullptr, void* id_sink_ctx = nullptr);
 
-  // Read only the image dimensions (width/height) without decoding.
-  // work_buf/work_size: optional pre-allocated scratch (must be >= ~45 KB, see kWorkSize).
-  // Falls back to heap allocation if not provided.
-  // Returns false if the entry is invalid or the format is unrecognised.
-  bool read_image_size(uint16_t entry_index, uint16_t& w, uint16_t& h, uint8_t* work_buf = nullptr,
-                       size_t work_size = 0);
-
-  // Returns the zip entry index of the cover image, or -1 if not found.
-  int cover_zip_idx() const { return epub_.cover_zip_idx(); }
-
   // Access the underlying EPUB for advanced queries.
   const Epub& epub() const {
     return epub_;
   }
 
-  // Direct access to the underlying ZIP file handle (benchmark/tools only).
-  IZipFile& file() {
-    return file_;
+  // The EPUB's path, for readers that want a file handle of their own.
+  const std::string& path() const {
+    return path_;
   }
 
+  // The cover writers touch only the cover's own state and file handle: one
+  // thread may write covers while another streams chapters.
   // Extract and write cover image to cover_path as a 1-bit packed bitmap file.
   // Header: uint16_t width, uint16_t height (LE), then packed row data.
   // max_w/max_h cap the output dimensions (aspect-ratio-preserving).
@@ -97,9 +69,20 @@ class Book {
                              uint8_t* work_buf = nullptr, size_t work_buf_size = 0);
 
  private:
+  // The cover at one of its sizes. A JPEG cover is entropy-decoded once into
+  // cover_plane_ and every size dithers that; anything else decodes per call.
+  // Covers read through cover_file_, a handle of their own, so the converter
+  // can write them on another thread while chapters stream through file_.
+  ImageError decode_cover(const ZipEntry& entry, uint16_t max_w, uint16_t max_h, DecodedImage& out,
+                          uint8_t* work_buf, size_t work_buf_size, bool scale_to_fill, ToneLut tone_lut,
+                          ToneHistogram* tone_hist);
+  GrayPlane cover_plane_;
+  int cover_plane_state_ = 0;  // 0 not tried, 1 cover_plane_ holds the cover, -1 not a decodable JPEG
+
+  std::string path_;
   StdioZipFile file_;
+  StdioZipFile cover_file_;
   Epub epub_;
-  bool file_open_ = false;
 };
 
 // Derive the cover.bin path for an epub file (small display thumbnail).

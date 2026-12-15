@@ -30,7 +30,6 @@ struct ZipEntry {
   uint32_t uncompressed_size = 0;
   uint32_t compressed_size = 0;
   uint32_t local_header_offset = 0;  // offset to the local file header
-  uint32_t data_offset = 0;          // offset to the first byte of file data (0 = not cached)
   uint16_t compression = 0;          // 0=stored, 8=deflate
 };
 
@@ -79,11 +78,6 @@ class ZipReader {
   const std::vector<ZipEntry>& entries() const {
     return entries_;
   }
-
-  // Build a ZipEntry by reading the local file header at `offset`.
-  // No central directory needed — reads ~30 bytes from disk.
-  // entry.name will be empty (callers should use magic-byte format detection).
-  static ZipError read_local_entry(IZipFile& file, uint32_t offset, ZipEntry& out);
 
   // Find an entry by name. Returns nullptr if not found.
   const ZipEntry* find(const char* name) const;

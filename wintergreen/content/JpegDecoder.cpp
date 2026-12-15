@@ -5,8 +5,9 @@
 //
 // Single-pass header parse: markers are read segment-by-segment from a
 // ZipEntryInput without buffering the whole header (avoids the 32KB header
-// buffer used by the Rust reference). Peak heap ≈ 10 KB (JpegState + working
-// buffers).  Output pixels are written directly into DecodedImage::data.
+// buffer used by the Rust reference). The luma is decoded into a
+// full-resolution GrayPlane (host-only code: w*h bytes), then scaled and
+// dithered from it; a cover is decoded once and dithered at every size.
 //
 // Supported: baseline (SOF0), first-scan-only progressive (SOF2).
 // Luminance (Y) channel decoded; Cb/Cr Huffman-decoded but discarded.
@@ -40,11 +41,8 @@ static constexpr uint8_t M_RST0 = 0xD0;
 static constexpr uint8_t M_RST7 = 0xD7;
 
 static constexpr int MAX_COMP = 4;
-// Sanity limit on source image total pixels.  With the streaming
-// ImageRowSink approach, we never hold the full decoded bitmap — the
-// real memory bottleneck is the y_row buffer (row_w * mcu_h), which
-// has its own OOM check.  Keep this high enough for common ebook
-// covers (up to ~3000×5000 = 15M pixels).
+// Sanity limit on source image total pixels. Keep this high enough for
+// common ebook covers (up to ~3000×5000 = 15M pixels).
 static constexpr uint32_t MAX_PIXELS = 8192u * 8192u;
 
 // ---------------------------------------------------------------------------
@@ -665,9 +663,11 @@ static int32_t extend_val(uint32_t bits, uint8_t size) {
 // Block decoding
 // ---------------------------------------------------------------------------
 
+// blk must arrive all zero; on success last_k is the highest zigzag index
+// written, so the caller can clear just blk[ZZ[0..last_k]] afterwards.
 static const char* decode_block(BitReader& r, const HuffTable& dc_ht, const HuffTable& ac_ht, int32_t& dc_pred,
-                                const uint16_t qt[64], int32_t blk[64], int se, uint8_t al) {
-  std::memset(blk, 0, 64 * sizeof(int32_t));
+                                const uint16_t qt[64], int32_t blk[64], int se, uint8_t al, int& last_k) {
+  last_k = 0;
 
   uint8_t dc_size = huff_decode(r, dc_ht);
   if (r.error())
@@ -702,6 +702,7 @@ static const char* decode_block(BitReader& r, const HuffTable& dc_ht, const Huff
         uint32_t bits = r.read_bits(size);
         int32_t val = extend_val(bits, size);
         blk[ZZ[k]] = val * (1 << al) * static_cast<int32_t>(qt[k]);
+        last_k = k;
         ++k;
       }
     }
@@ -750,7 +751,8 @@ static inline uint8_t idct_clamp(int32_t x) {
   return static_cast<uint8_t>(x < 0 ? 0 : (x > 255 ? 255 : x));
 }
 
-static void idct(const int32_t block[64], uint8_t out[64]) {
+// Writes the 8x8 pixels to out, rows `stride` bytes apart.
+static void idct(const int32_t block[64], uint8_t* out, size_t stride) {
   int32_t ws[64];
 
   // Row pass
@@ -801,8 +803,8 @@ static void idct(const int32_t block[64], uint8_t out[64]) {
 
     if (!d1 && !d2 && !d3 && !d4 && !d5 && !d6 && !d7) {
       uint8_t v = idct_clamp(idct_descale(d0, IDCT_P1 + 3) + 128);
-      out[col] = out[col + 8] = out[col + 16] = out[col + 24] = v;
-      out[col + 32] = out[col + 40] = out[col + 48] = out[col + 56] = v;
+      for (int k = 0; k < 8; ++k)
+        out[col + k * stride] = v;
       continue;
     }
 
@@ -825,15 +827,31 @@ static void idct(const int32_t block[64], uint8_t out[64]) {
     o3 += s1 + s4;
 
     int32_t sh = IDCT_CB + IDCT_P1 + 3;
-    out[col] = idct_clamp(idct_descale(t10 + o3, sh) + 128);
-    out[col + 56] = idct_clamp(idct_descale(t10 - o3, sh) + 128);
-    out[col + 8] = idct_clamp(idct_descale(t11 + o2, sh) + 128);
-    out[col + 48] = idct_clamp(idct_descale(t11 - o2, sh) + 128);
-    out[col + 16] = idct_clamp(idct_descale(t12 + o1, sh) + 128);
-    out[col + 40] = idct_clamp(idct_descale(t12 - o1, sh) + 128);
-    out[col + 24] = idct_clamp(idct_descale(t13 + o0, sh) + 128);
-    out[col + 32] = idct_clamp(idct_descale(t13 - o0, sh) + 128);
+    out[col + 0 * stride] = idct_clamp(idct_descale(t10 + o3, sh) + 128);
+    out[col + 7 * stride] = idct_clamp(idct_descale(t10 - o3, sh) + 128);
+    out[col + 1 * stride] = idct_clamp(idct_descale(t11 + o2, sh) + 128);
+    out[col + 6 * stride] = idct_clamp(idct_descale(t11 - o2, sh) + 128);
+    out[col + 2 * stride] = idct_clamp(idct_descale(t12 + o1, sh) + 128);
+    out[col + 5 * stride] = idct_clamp(idct_descale(t12 - o1, sh) + 128);
+    out[col + 3 * stride] = idct_clamp(idct_descale(t13 + o0, sh) + 128);
+    out[col + 4 * stride] = idct_clamp(idct_descale(t13 - o0, sh) + 128);
   }
+}
+
+// IDCT a decoded block into out (rows `stride` bytes apart), then zero it for
+// the next block (last_k: decode_block's highest zigzag index written).
+static void emit_block(int32_t block[64], int last_k, uint8_t* out, size_t stride) {
+  if (last_k == 0) {
+    // DC only: exactly what idct() gives, since every row and column of it
+    // takes the all-AC-zero shortcut there.
+    const uint8_t v = idct_clamp(idct_descale(block[0] * (1 << IDCT_P1), IDCT_P1 + 3) + 128);
+    for (int row = 0; row < 8; ++row)
+      std::memset(out + row * stride, v, 8);
+    block[0] = 0;
+    return;
+  }
+  idct(block, out, stride);
+  std::memset(block, 0, 64 * sizeof(int32_t));
 }
 
 // ---------------------------------------------------------------------------
@@ -888,14 +906,136 @@ static void dither_row(const uint8_t* row, uint32_t x_step, int out_w, int16_t* 
 // Baseline decode
 // ---------------------------------------------------------------------------
 
-static const char* decode_baseline(const JpegState& st, BitReader& r, uint16_t max_w, uint16_t max_h, DecodedImage& out,
-                                   bool scale_to_fill, ImageRowSink* sink, ToneLut tone_lut = nullptr,
-                                   ToneHistogram* tone_hist = nullptr) {
+static const char* decode_luma(const JpegState& st, BitReader& r, GrayPlane& plane) {
   int w = st.width, h = st.height;
   if (!w || !h)
     return "jpeg: zero dimensions";
   if (static_cast<uint32_t>(w) * static_cast<uint32_t>(h) > MAX_PIXELS)
     return "jpeg: exceeds pixel limit";
+
+  // Non-interleaved scan (single component): MCU = 1 data unit (8×8 block).
+  // Interleaved scan (multiple components): MCU = max_h×max_v blocks.
+  bool non_interleaved = (st.scan_num_comp == 1);
+  int mcu_w = non_interleaved ? 8 : st.max_h * 8;
+  int mcu_h = non_interleaved ? 8 : st.max_v * 8;
+  int mcus_x = (w + mcu_w - 1) / mcu_w;
+  int mcus_y = (h + mcu_h - 1) / mcu_h;
+  int row_w = mcus_x * mcu_w;
+
+  // One MCU row of luma, padded to whole MCUs; its first w columns of its
+  // first (up to) mcu_h rows are copied into the plane.
+  auto y_row = std::unique_ptr<uint8_t[]>(new (std::nothrow) uint8_t[row_w * mcu_h]);
+  if (!y_row)
+    return "jpeg: OOM for y_row";
+  plane.width = static_cast<uint16_t>(w);
+  plane.height = static_cast<uint16_t>(h);
+  plane.data.assign(static_cast<size_t>(w) * static_cast<size_t>(h), 0);
+
+  int32_t dc_pred[MAX_COMP] = {};
+  int32_t block[64] = {};  // all zero between blocks (emit_block clears it)
+  int last_k = 0;
+  uint32_t mcu_cnt = 0;
+  uint32_t total_mcus = static_cast<uint32_t>(mcus_x) * static_cast<uint32_t>(mcus_y);
+
+  for (int mcu_row = 0; mcu_row < mcus_y; ++mcu_row) {
+    std::fill(y_row.get(), y_row.get() + row_w * mcu_h, uint8_t(128));
+
+    for (int mcu_col = 0; mcu_col < mcus_x; ++mcu_col) {
+      if (non_interleaved) {
+        // Non-interleaved: one block per MCU, always Y (first component).
+        int ci = st.scan_order[0];
+        const Component& c = st.comp[ci];
+        const char* e = decode_block(r, st.dc_huff[c.dc_tbl], st.ac_huff[c.ac_tbl], dc_pred[ci], st.qt[c.qt_idx], block,
+                                     st.scan_se, st.scan_al, last_k);
+        if (e)
+          return e;
+        emit_block(block, last_k, y_row.get() + mcu_col * 8, static_cast<size_t>(row_w));
+      } else {
+        // Interleaved: h_samp × v_samp blocks per component per MCU.
+        for (int sci = 0; sci < st.scan_num_comp; ++sci) {
+          int ci = st.scan_order[sci];
+          const Component& c = st.comp[ci];
+          bool is_y = (ci == 0);
+
+          for (int bv = 0; bv < c.v_samp; ++bv) {
+            for (int bh = 0; bh < c.h_samp; ++bh) {
+              if (is_y) {
+                const char* e = decode_block(r, st.dc_huff[c.dc_tbl], st.ac_huff[c.ac_tbl], dc_pred[ci],
+                                             st.qt[c.qt_idx], block, st.scan_se, st.scan_al, last_k);
+                if (e)
+                  return e;
+                const size_t bx = static_cast<size_t>(mcu_col * mcu_w + bh * 8);
+                const size_t by = static_cast<size_t>(bv * 8);
+                emit_block(block, last_k, y_row.get() + by * row_w + bx, static_cast<size_t>(row_w));
+              } else {
+                const char* e = skip_block(r, st.dc_huff[c.dc_tbl], st.ac_huff[c.ac_tbl], dc_pred[ci], st.scan_se);
+                if (e)
+                  return e;
+              }
+            }
+          }
+        }
+      }
+
+      ++mcu_cnt;
+      if (st.restart_interval > 0 && mcu_cnt % st.restart_interval == 0 && mcu_cnt < total_mcus) {
+        r.consume_restart();
+        std::memset(dc_pred, 0, sizeof(dc_pred));
+      }
+    }
+
+    for (int py = 0; py < mcu_h; ++py) {
+      int src_y = mcu_row * mcu_h + py;
+      if (src_y >= h)
+        break;
+      std::memcpy(plane.data.data() + static_cast<size_t>(src_y) * w, y_row.get() + py * row_w,
+                  static_cast<size_t>(w));
+    }
+  }
+  return nullptr;
+}
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+
+ImageError decode_jpeg_gray_plane(IZipFile& file, const ZipEntry& entry, GrayPlane& plane, uint8_t* work_buf,
+                                  size_t work_buf_size) {
+  // If no work_buf provided, allocate one here.
+  std::unique_ptr<uint8_t[]> owned_work;
+  if (!work_buf || work_buf_size < ZipEntryInput::kMinWorkBufSize) {
+    owned_work = std::unique_ptr<uint8_t[]>(new (std::nothrow) uint8_t[ZipEntryInput::kMinWorkBufSize]);
+    if (!owned_work)
+      return ImageError::ReadError;
+    work_buf = owned_work.get();
+    work_buf_size = ZipEntryInput::kMinWorkBufSize;
+  }
+
+  ZipEntryInput inp;
+  if (inp.open(file, entry, work_buf, work_buf_size) != ZipError::Ok)
+    return ImageError::ReadError;
+
+  // Heap-allocate JpegState to avoid blowing the stack (~6 KB struct)
+  auto st = std::unique_ptr<JpegState>(new (std::nothrow) JpegState());
+  if (!st)
+    return ImageError::ReadError;
+
+  if (parse_jpeg_header(inp, *st) || validate_tables(*st))
+    return ImageError::InvalidData;
+
+  BitReader r(inp);
+  if (decode_luma(*st, r, plane)) {
+    plane = GrayPlane{};
+    return ImageError::InvalidData;
+  }
+  return ImageError::Ok;
+}
+
+ImageError dither_gray_plane(const GrayPlane& plane, uint16_t max_w, uint16_t max_h, DecodedImage& out,
+                             bool scale_to_fill, ToneLut tone_lut, ToneHistogram* tone_hist) {
+  const int w = plane.width, h = plane.height;
+  if (!w || !h || plane.data.size() != static_cast<size_t>(w) * static_cast<size_t>(h))
+    return ImageError::InvalidData;
 
   // Compute output dimensions (aspect-ratio-preserving)
   int out_w, out_h;
@@ -918,172 +1058,43 @@ static const char* decode_baseline(const JpegState& st, BitReader& r, uint16_t m
     out_w = std::max(1, static_cast<int>(static_cast<uint32_t>(w) * max_h / h));
   }
 
+  // Nearest source sample per output pixel, 16.16 fixed point, dithered in
+  // the same pass (see dither_row): the image is scaled from grayscale and
+  // dithered exactly once.
   uint32_t x_step = (static_cast<uint32_t>(w) << 16) / static_cast<uint32_t>(out_w);
   uint32_t y_step = (static_cast<uint32_t>(h) << 16) / static_cast<uint32_t>(out_h);
-  int out_stride = (out_w + 7) / 8;
-
-  // Non-interleaved scan (single component): MCU = 1 data unit (8×8 block).
-  // Interleaved scan (multiple components): MCU = max_h×max_v blocks.
-  bool non_interleaved = (st.scan_num_comp == 1);
-  int mcu_w = non_interleaved ? 8 : st.max_h * 8;
-  int mcu_h = non_interleaved ? 8 : st.max_v * 8;
-  int mcus_x = (w + mcu_w - 1) / mcu_w;
-  int mcus_y = (h + mcu_h - 1) / mcu_h;
-  int row_w = mcus_x * mcu_w;
-
-  // Allocate working buffers on heap to stay off the (small) stack
-  auto y_row = std::unique_ptr<uint8_t[]>(new (std::nothrow) uint8_t[row_w * mcu_h]);
-  if (!y_row)
-    return "jpeg: OOM for y_row";
+  size_t out_stride = (static_cast<size_t>(out_w) + 7) / 8;
 
   out.width = static_cast<uint16_t>(out_w);
   out.height = static_cast<uint16_t>(out_h);
-  if (!sink) {
-    size_t data_bytes = static_cast<size_t>(out_stride) * static_cast<size_t>(out_h);
-    out.data.resize(data_bytes);
-    std::fill(out.data.begin(), out.data.end(), uint8_t(0));
+  out.data.assign(out_stride * static_cast<size_t>(out_h), 0);
+
+  std::vector<int16_t> err(3 * (static_cast<size_t>(out_w) + 4), 0);
+  int16_t* err_cur = err.data();
+  int16_t* err_nxt = err_cur + out_w + 4;
+  int16_t* err_nxt2 = err_nxt + out_w + 4;
+  for (int out_y = 0; out_y < out_h; ++out_y) {
+    const size_t src_y = (static_cast<uint32_t>(out_y) * y_step) >> 16;
+    dither_row(plane.data.data() + src_y * static_cast<size_t>(w), x_step, out_w, err_cur, err_nxt, err_nxt2,
+               out.data.data() + static_cast<size_t>(out_y) * out_stride, tone_lut, tone_hist);
+    // Rotate three error rows: cur←nxt, nxt←nxt2, nxt2←fresh
+    int16_t* done = err_cur;
+    err_cur = err_nxt;
+    err_nxt = err_nxt2;
+    err_nxt2 = done;
+    std::fill(err_nxt2, err_nxt2 + out_w + 4, int16_t(0));
   }
-
-  auto err_cur = std::unique_ptr<int16_t[]>(new (std::nothrow) int16_t[out_w + 4]());
-  auto err_nxt = std::unique_ptr<int16_t[]>(new (std::nothrow) int16_t[out_w + 4]());
-  auto err_nxt2 = std::unique_ptr<int16_t[]>(new (std::nothrow) int16_t[out_w + 4]());
-  if (!err_cur || !err_nxt || !err_nxt2)
-    return "jpeg: OOM for dither buffers";
-
-  int32_t dc_pred[MAX_COMP] = {};
-  int32_t block[64];
-  uint8_t pix[64];
-  uint32_t mcu_cnt = 0;
-  uint32_t total_mcus = static_cast<uint32_t>(mcus_x) * static_cast<uint32_t>(mcus_y);
-  int out_y = 0;
-
-  for (int mcu_row = 0; mcu_row < mcus_y; ++mcu_row) {
-    std::fill(y_row.get(), y_row.get() + row_w * mcu_h, uint8_t(128));
-
-    for (int mcu_col = 0; mcu_col < mcus_x; ++mcu_col) {
-      if (non_interleaved) {
-        // Non-interleaved: one block per MCU, always Y (first component).
-        int ci = st.scan_order[0];
-        const Component& c = st.comp[ci];
-        const char* e = decode_block(r, st.dc_huff[c.dc_tbl], st.ac_huff[c.ac_tbl], dc_pred[ci], st.qt[c.qt_idx], block,
-                                     st.scan_se, st.scan_al);
-        if (e)
-          return e;
-        idct(block, pix);
-        int bx = mcu_col * 8;
-        for (int row = 0; row < 8; ++row)
-          std::memcpy(y_row.get() + row * row_w + bx, pix + row * 8, 8);
-      } else {
-        // Interleaved: h_samp × v_samp blocks per component per MCU.
-        for (int sci = 0; sci < st.scan_num_comp; ++sci) {
-          int ci = st.scan_order[sci];
-          const Component& c = st.comp[ci];
-          bool is_y = (ci == 0);
-
-          for (int bv = 0; bv < c.v_samp; ++bv) {
-            for (int bh = 0; bh < c.h_samp; ++bh) {
-              if (is_y) {
-                const char* e = decode_block(r, st.dc_huff[c.dc_tbl], st.ac_huff[c.ac_tbl], dc_pred[ci],
-                                             st.qt[c.qt_idx], block, st.scan_se, st.scan_al);
-                if (e)
-                  return e;
-                idct(block, pix);
-                int bx = mcu_col * mcu_w + bh * 8;
-                int by = bv * 8;
-                for (int row = 0; row < 8; ++row)
-                  std::memcpy(y_row.get() + (by + row) * row_w + bx, pix + row * 8, 8);
-              } else {
-                const char* e = skip_block(r, st.dc_huff[c.dc_tbl], st.ac_huff[c.ac_tbl], dc_pred[ci], st.scan_se);
-                if (e)
-                  return e;
-              }
-            }
-          }
-        }
-      }
-
-      ++mcu_cnt;
-      if (st.restart_interval > 0 && mcu_cnt % st.restart_interval == 0 && mcu_cnt < total_mcus) {
-        r.consume_restart();
-        std::memset(dc_pred, 0, sizeof(dc_pred));
-      }
-    }
-
-    // Dither this MCU row to 1-bit output
-    for (int py = 0; py < mcu_h; ++py) {
-      int src_y = mcu_row * mcu_h + py;
-      if (src_y >= h || out_y >= out_h)
-        break;
-      // Emit all output rows that map to this source row (handles upscaling too).
-      while (out_y < out_h) {
-        int target_src_y = static_cast<int>((static_cast<uint32_t>(out_y) * y_step) >> 16);
-        if (target_src_y != src_y)
-          break;
-        if (sink) {
-          uint8_t temp_row[128];  // byte accumulator writes all bytes; no zero-init needed
-          dither_row(y_row.get() + py * row_w, x_step, out_w, err_cur.get(), err_nxt.get(), err_nxt2.get(), temp_row,
-                     tone_lut, tone_hist);
-          sink->emit_row(sink->ctx, static_cast<uint16_t>(out_y), temp_row, static_cast<uint16_t>(out_w));
-        } else {
-          uint8_t* out_row = out.data.data() + out_y * out_stride;
-          dither_row(y_row.get() + py * row_w, x_step, out_w, err_cur.get(), err_nxt.get(), err_nxt2.get(), out_row,
-                     tone_lut, tone_hist);
-        }
-        ++out_y;
-        // Rotate three error rows: cur←nxt, nxt←nxt2, nxt2←fresh
-        std::swap(err_cur, err_nxt);
-        std::swap(err_nxt, err_nxt2);
-        std::fill(err_nxt2.get(), err_nxt2.get() + out_w + 4, int16_t(0));
-      }
-    }
-  }
-
-  out.height = static_cast<uint16_t>(out_y);
-  return nullptr;
+  return ImageError::Ok;
 }
-
-// ---------------------------------------------------------------------------
-// Public API
-// ---------------------------------------------------------------------------
 
 ImageError decode_jpeg_from_entry(IZipFile& file, const ZipEntry& entry, uint16_t max_w, uint16_t max_h,
                                   DecodedImage& out, uint8_t* work_buf, size_t work_buf_size, bool scale_to_fill,
-                                  ImageRowSink* sink, ToneLut tone_lut, ToneHistogram* tone_hist) {
-  // If no work_buf provided, allocate one here.
-  std::unique_ptr<uint8_t[]> owned_work;
-  if (!work_buf || work_buf_size < ZipEntryInput::kMinWorkBufSize) {
-    owned_work = std::unique_ptr<uint8_t[]>(new (std::nothrow) uint8_t[ZipEntryInput::kMinWorkBufSize]);
-    if (!owned_work)
-      return ImageError::ReadError;
-    work_buf = owned_work.get();
-    work_buf_size = ZipEntryInput::kMinWorkBufSize;
-  }
-
-  ZipEntryInput inp;
-  if (inp.open(file, entry, work_buf, work_buf_size) != ZipError::Ok)
-    return ImageError::ReadError;
-
-  // Heap-allocate JpegState to avoid blowing the stack (~6 KB struct)
-  auto st = std::unique_ptr<JpegState>(new (std::nothrow) JpegState());
-  if (!st)
-    return ImageError::ReadError;
-
-  const char* err = parse_jpeg_header(inp, *st);
-  if (err) {
-    return ImageError::InvalidData;
-  }
-  err = validate_tables(*st);
-  if (err) {
-    return ImageError::InvalidData;
-  }
-
-  BitReader r(inp);
-  err = decode_baseline(*st, r, max_w, max_h, out, scale_to_fill, sink, tone_lut, tone_hist);
-  if (err) {
-    return ImageError::InvalidData;
-  }
-
-  return ImageError::Ok;
+                                  ToneLut tone_lut, ToneHistogram* tone_hist) {
+  GrayPlane plane;
+  const ImageError err = decode_jpeg_gray_plane(file, entry, plane, work_buf, work_buf_size);
+  if (err != ImageError::Ok)
+    return err;
+  return dither_gray_plane(plane, max_w, max_h, out, scale_to_fill, tone_lut, tone_hist);
 }
 
 }  // namespace wintergreen
