@@ -66,13 +66,13 @@ if [[ ! -f $cache ]]; then
     cmake -S tools/tests -B "$BUILD" "${gen[@]}" >"$WORK/configure.log" 2>&1 ||
     { cat "$WORK/configure.log"; echo FAIL; exit 1; }
 fi
-targets=("${TESTS[@]}")
-((${#books[@]} + ${#epubs[@]})) && targets+=(paginate_book_test)
-((${#epubs[@]})) && targets+=(convert_epubs)
+target=unit_tests  # = TESTS (tools/tests/CMakeLists.txt)
+((${#books[@]})) && target=book_tests
+((${#epubs[@]})) && target=bake_tests
 # Keep going past a failed compile: a test that did not build reads as FAIL.
 keep=(-k)
 grep -q '^CMAKE_GENERATOR:INTERNAL=Ninja$' "$cache" && keep=(-k 0)
-if ! cmake --build "$BUILD" -j "$JOBS" --target "${targets[@]}" -- "${keep[@]}" >"$WORK/build.log" 2>&1; then
+if ! cmake --build "$BUILD" -j "$JOBS" --target "$target" -- "${keep[@]}" >"$WORK/build.log" 2>&1; then
   grep -Ev '^\[ *[0-9]+(/[0-9]+|%)\]' "$WORK/build.log" || true
 fi
 

@@ -33,6 +33,8 @@ function(wg_test name)
   target_link_libraries(${name} PRIVATE ${ARGN})
 endfunction()
 
+set(UNIT_TESTS json_scan_test lut_test blit_test blank_para_test stretch_lut_test font_test
+    labels_test book_index_test baked_line_test gray_page_test)
 wg_test(json_scan_test)
 wg_test(lut_test)
 wg_test(blit_test gray)
@@ -44,4 +46,13 @@ wg_test(book_index_test index core_read)
 wg_test(baked_line_test gray core_bake core_font)
 wg_test(gray_page_test gray core_bake core_font)
 wg_test(paginate_book_test core_read)
-# convert_epubs comes from tools/books (built only when run.sh bakes EPUBs).
+
+# What run.sh builds, one target per kind of run: CMake's Makefiles build the
+# targets named on one command line one after another, its dependencies in
+# parallel. convert_epubs comes from tools/books.
+add_custom_target(unit_tests)
+add_dependencies(unit_tests ${UNIT_TESTS})
+add_custom_target(book_tests)
+add_dependencies(book_tests unit_tests paginate_book_test)
+add_custom_target(bake_tests)
+add_dependencies(bake_tests book_tests convert_epubs)
