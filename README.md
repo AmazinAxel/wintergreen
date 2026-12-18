@@ -16,8 +16,8 @@ Paste and fill the following settings into the `WintergreenConfig.h` file in you
 namespace wintergreen::config {
   inline constexpr const char* kWifiName = "";
   inline constexpr const char* kWifiPassword = "";
-  inline constexpr const char* syncServer = ""; // an IP, a hostname, or a .local name
-  inline constexpr const char* kSyncToken = ""; // the server's BOOKSYNC_TOKEN, "" sends none
+  inline constexpr const char* syncServer = ""; // Can be .local!
+  inline constexpr const char* kSyncToken = ""; // the server's BOOKSYNC_TOKEN
 
   inline constexpr uint8_t kAutoSleepMinutes = 1;
 
