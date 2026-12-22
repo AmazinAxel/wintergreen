@@ -34,9 +34,10 @@ function(wg_test name)
 endfunction()
 
 set(UNIT_TESTS json_scan_test lut_test blit_test blank_para_test stretch_lut_test font_test
-    labels_test book_index_test baked_line_test gray_page_test)
+    labels_test book_index_test baked_line_test gray_page_test hold_wait_test)
 wg_test(json_scan_test)
 wg_test(lut_test)
+wg_test(hold_wait_test)
 wg_test(blit_test gray)
 wg_test(blank_para_test core_layout)
 wg_test(stretch_lut_test core_decode)

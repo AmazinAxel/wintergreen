@@ -84,6 +84,20 @@ struct HoldRepeat { // button holding
     // repeats — that reads as a freeze followed by a jump.
     return static_cast<int>(n < kMaxPerTick ? n : kMaxPerTick);
   }
+
+  // Milliseconds of further hold until tick() next returns a repeat: the
+  // deadline the UI loop blocks until while the key stays down, instead of
+  // running 25 ms frames to watch held_ms grow. UINT32_MAX while not held; a
+  // release ends any wait through ui_wake (the sampler gives it on every
+  // debounced change). Same arithmetic as tick(): repeat number `fired + 1`
+  // falls due at kHoldDelayMs + fired * kHoldRepeatMs of hold.
+  uint32_t wait_ms() const {
+    if (held_ms == 0)
+      return UINT32_MAX;
+    constexpr uint32_t kInterval = config::kHoldRepeatMs > 0 ? config::kHoldRepeatMs : 1;
+    const uint32_t next = config::kHoldDelayMs + fired * kInterval;
+    return held_ms < next ? next - held_ms : 1;
+  }
 };
 
 class IInputSource {

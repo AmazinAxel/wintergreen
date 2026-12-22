@@ -296,6 +296,18 @@ void HomeScreen::update(const ButtonState& buttons, DrawBuffer& buf, IRuntime& r
   ListMenuScreen::update(fwd, buf, runtime);
 }
 
+uint32_t HomeScreen::hold_wait_ms() const {
+  uint32_t wait = ListMenuScreen::hold_wait_ms();
+  // Same counting as update(): the first down frame adds nothing, so after it
+  // the whole kHiddenHoldMs is still to come.
+  if (!back_ignore_ && back_was_down_ && !back_consumed_) {
+    const uint32_t left = back_hold_ms_ < kHiddenHoldMs ? kHiddenHoldMs - back_hold_ms_ : 1;
+    if (left < wait)
+      wait = left;
+  }
+  return wait;
+}
+
 void HomeScreen::draw_all_(DrawBuffer& buf, std::optional<uint8_t> battery_pct) const {
   if (!ui_font_.valid()) return;
   const int W = buf.width();

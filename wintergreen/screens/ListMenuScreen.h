@@ -92,6 +92,11 @@ class ListMenuScreen : public IScreen {
   void start(DrawBuffer& buf, IRuntime& runtime) override;
   void stop() override {}
   void update(const ButtonState& buttons, DrawBuffer& buf, IRuntime& runtime) override;
+  // Next up/down repeat; nothing else in update() is timed while a key is down.
+  uint32_t hold_wait_ms() const override {
+    const uint32_t up = hold_up_.wait_ms(), down = hold_down_.wait_ms();
+    return up < down ? up : down;
+  }
 
  protected:
   // Title lines a row reserves. With 2 the title word-wraps onto a second line

@@ -246,9 +246,9 @@ void ReaderScreen::update(const ButtonState& buttons, DrawBuffer& buf, IRuntime&
     render_page_(buf);
     buf.refresh();
   } else if (open_ok_ && !buf.display().is_busy()) {
-    // First frame after the waveform (the loop runs frame cadence while the
-    // panel is busy): read the neighbouring pages' lists now, so a turn reads
-    // nothing from the card on the press path.
+    // First frame after the waveform (its BUSY falling edge wakes the loop):
+    // read the neighbouring pages' lists now, so a turn reads nothing from the
+    // card on the press path.
     prefetch_();
     app_->load_deferred_index();  // resumed into a book: off the Back path
   }

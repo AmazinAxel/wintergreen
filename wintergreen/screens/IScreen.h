@@ -40,6 +40,16 @@ class IScreen {
   // Call buf.refresh() internally when the display needs updating.
   virtual void update(const ButtonState& buttons, DrawBuffer& buf, IRuntime& runtime) = 0;
 
+  // While a key is down: milliseconds until update() next has a hold deadline
+  // to act on (a repeat, a long press), UINT32_MAX for none. The UI loop blocks
+  // that long instead of running 25 ms frames; a release or a new press ends the
+  // wait early (ui_wake). 0 = "keep the frame cadence", the default, so a screen
+  // that times anything else per frame while a key is down stays correct
+  // without knowing about this.
+  virtual uint32_t hold_wait_ms() const {
+    return 0;
+  }
+
  protected:
   Application* app_ = nullptr;
 };

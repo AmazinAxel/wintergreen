@@ -50,6 +50,12 @@ class ReaderScreen final : public IScreen, private GrayImageSource {
   // resume(): return from a child screen — handle any pending navigation, then re-render.
   void resume(DrawBuffer& buf, IRuntime& runtime) override;
   void update(const ButtonState& buttons, DrawBuffer& buf, IRuntime& runtime) override;
+  // Next page repeat. The read-ahead update() also runs is on the panel's BUSY
+  // edge, which wakes the loop by itself.
+  uint32_t hold_wait_ms() const override {
+    const uint32_t next = hold_next_.wait_ms(), prev = hold_prev_.wait_ms();
+    return next < prev ? next : prev;
+  }
 
  private:
   const BitmapFontSet* ext_font_set_ = nullptr;  // from set_fonts()
