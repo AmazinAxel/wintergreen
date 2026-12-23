@@ -262,13 +262,13 @@ moot with it.
 
 Endpoints: `POST /booksync` (the whole negotiation) and `GET /booksync/<dir>/<file>` (one
 book file). Book directory names are validated against `/^[A-Za-z0-9 ._-]+$/` and rejected
-if they contain `..` or start with `.` — they are used as path segments, and dot dirs
+if they start with `.` (dots inside are fine) — they are used as path segments, and dot dirs
 (`.epubs`, `.incoming`) must never be listed or served. `books::slug` (`tools/books/labels.cpp`)
 produces names that pass.
 
 Book names contain spaces, so anything built on them must encode them.
 
-Two host-side tests worth keeping green:
-`hosts/alechomelab/webserver/booksync.test.js` (the negotiation, including the
-confirm-before-unlink ordering) and `tools/tests/json_scan_test.cpp` (the device's
+One host-side test worth keeping green: `tools/tests/json_scan_test.cpp` (the device's
 hand-rolled JSON scanner, under ASan/UBSan, including every truncation of a valid reply).
+The server side has none: after a change, check by hand that the finished list is saved
+before any book is deleted.
