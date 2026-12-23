@@ -191,11 +191,12 @@ class Application {
   void update(const ButtonState& buttons, uint32_t dt_ms, DrawBuffer& buf, IRuntime& runtime);
   bool running() const;
   // How long the UI loop may block before update() has work again, or 0 for
-  // ordinary frame cadence (anything in motion: a button down, a transition,
-  // the panel mid-waveform, the perf hold, a pending card write). Otherwise
-  // the nearest timer: the 1 s battery poll or auto-sleep. Input, clicker and
-  // sync end the wait early through ui_wake, so this is a ceiling, never a
-  // delay on anything that happens.
+  // ordinary frame cadence (a queued transition; a key down on a screen that
+  // times nothing it can name, or on a screen put up this frame). Otherwise
+  // the nearest deadline: a hold repeat or long press, the power hold, the perf
+  // hold release, a deferred card write, the 1 s battery poll or auto-sleep.
+  // Input, the panel's BUSY edge, clicker, sync and USB end the wait early
+  // through ui_wake, so this is a ceiling, never a delay on anything that happens.
   uint32_t idle_wait_ms(DrawBuffer& buf) const;
 
  private:
@@ -207,9 +208,13 @@ class Application {
   uint32_t perf_idle_ms_ = 0;
   bool awake_held_ = false;  // keep_awake() this frame; see there
   static constexpr uint32_t kPerfHoldMs = 300;
-  // Any button held at the last update(): power hold and hold-repeat count
-  // frames' worth of dt while it lasts, so the loop keeps its cadence.
+  // Any button held at the last update(). Holds are deadlines (the top
+  // screen's hold_wait_ms(), the power hold), so this no longer keeps the frame
+  // cadence by itself; see idle_wait_ms().
   bool buttons_down_ = false;
+  // The last update() changed the top screen: it has not had a frame with the
+  // held key yet, so idle_wait_ms() gives it one at cadence.
+  bool top_changed_ = false;
 
   // Low-battery cutoff state — see Application::update.
   // Wall time the battery must stay below the cutoff before acting. Comfortably
@@ -222,6 +227,7 @@ class Application {
   // Power button: armed on a rising edge only, so the press that woke us from
   // deep sleep (cleared by main.cpp) can never register as an action.
   bool power_armed_ = false;
+  bool power_down_ = false;  // at the last update(); see idle_wait_ms()
   uint32_t power_hold_ms_ = 0;
 
   // True for the frame whose Confirm is a power-button tap rather than the front

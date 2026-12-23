@@ -21,6 +21,8 @@ class HomeScreen final : public ListMenuScreen {
   void draw_all_(DrawBuffer& buf, std::optional<uint8_t> battery_pct = std::nullopt) const override;
 
   void update(const ButtonState& buttons, DrawBuffer& buf, IRuntime& runtime) override;
+  // The list's repeats, and the Back long press that opens the hidden list.
+  uint32_t hold_wait_ms() const override;
 
 
  protected:

@@ -49,11 +49,13 @@ those SD writes are not latency; the panel's `deep_sleep()` is sent last.
 
 **The CPU never light-sleeps between frames.** The loop is already deadline-driven
 (old plan item B4, read 2026-11-12; fully event-driven 2026-11-25): `main.cpp` waits
-`Application::idle_wait_ms()` — 0 only while a button is down, power is armed or a
-transition is queued; otherwise until the nearest deadline (perf-hold release, deferred
-card write, battery poll, auto-sleep) — shortened to the clicker hold deadline, and woken
+`Application::idle_wait_ms()` — 0 only while a transition is queued (or for a key down
+on a screen that keeps the default `IScreen::hold_wait_ms()`); otherwise until the nearest
+deadline (a hold repeat or long press, the power hold, perf-hold release, deferred card
+write, battery poll, auto-sleep) — shortened to the clicker hold deadline, and woken
 early through `g_ui_wake` by input edges, the panel's BUSY falling edge and the radio /
-USB tasks. The 25 ms frame cadence runs only while a key is down. What still wakes the core regardless is the 5 ms
+USB tasks. Since 2026-12-22 not even a held key keeps the 25 ms frame cadence (see
+"Holds are deadlines" below). What still wakes the core regardless is the 5 ms
 `esp_timer` button sampler (`input.h`), which the ADC ladders need. Between wakes the
 core idles (WFI) awake at ~15 mA; the only levers are deep sleep sooner and B1 below.
 A longer frame period saves a fraction of a milliamp and costs input latency —
@@ -121,8 +123,8 @@ panel traffic.
 
 The loop no longer wakes 40 times a second to find nothing. After `app.update`,
 `main.cpp` asks `Application::idle_wait_ms(buf)`: **0** (keep the 25 ms cadence) only
-while a button is down (`buttons_down_`, hold-repeat timing), power is armed or a
-transition is queued; else the nearest deadline (perf-hold release, `persist_pending_`'s
+while a transition is queued (until 2026-12-22 also while a button was down or power
+armed; see "Holds are deadlines"); else the nearest deadline (perf-hold release, `persist_pending_`'s
 quiet period, 1 s battery poll, auto-sleep; the panel-idle ones skipped while it is busy,
 because its BUSY edge wakes the loop: `epd.h` `busy_isr_` gives `g_ui_wake`). Until
 2026-11-25 a busy panel, the perf hold, a pending persist, a sync and a clicker connect all
@@ -132,6 +134,20 @@ and clicker tasks `ui_wake()` at every state change; `keep_awake()` is a latch
 clicker key down shortens the wait to exactly `wg_clicker::hold_wait_ms()`. `Esp32Runtime::wait_next_frame(budget)` blocks on
 `g_ui_wake` for that long (`UINT32_MAX` = `portMAX_DELAY`), ticks **rounded up** so a
 deadline a few ms away is not a zero-tick spin.
+
+**Holds are deadlines (2026-12-22).** A key down used to keep the 25 ms cadence so that
+`HoldRepeat` and the power / Back long presses could watch their counters grow: ~10 empty
+frames before the first repeat and 4 between repeats. Now the top screen names its next
+deadline (`IScreen::hold_wait_ms()`: `HoldRepeat::wait_ms()` for list and reader repeats,
+HomeScreen adds the Back hold) and `Application` adds the power hold; the loop blocks until
+then, and the release or any other press ends the wait (the sampler gives `g_ui_wake` on
+every debounced change). The counting is unchanged: dt is still the measured frame, and
+the first down frame still adds nothing, so its deadline is the full `kHoldDelayMs`. Three
+cases keep one frame at cadence: a screen put up this frame with a key still down
+(`top_changed_`, its holds have not started counting), a power tap that pressed and
+released inside one long frame (armed with the key up: resolves next frame), and any
+screen that leaves `hold_wait_ms()` at its default 0. A new screen, or new per-frame timing
+while a key is down, needs an override or keeps that default. Not device-tested yet.
 
 **Anything that changes state asynchronously must call `ui_wake()`**, or the screen shows
 it only at the next deadline (up to 1 s): input edges, clicker presses, clicker connect
@@ -204,7 +220,9 @@ Three load-bearing details:
   `input.clear_button(Button::Power)` in `main.cpp`, so a wake hold can never read as
   hold-to-sleep or select.
 - The tap necessarily resolves on **release** — the only way to tell it from a hold.
-- `main.cpp` waits for GPIO3 HIGH before `esp_deep_sleep_start()`. Wake is
+- `main.cpp` waits for GPIO3 HIGH before `esp_deep_sleep_start()` (`wait_power_release_()`:
+  blocks on a rising-edge interrupt on GPIO3, re-reading the pin after every edge, 5 s
+  bound; taken off again before sleep; 10 ms re-read only if the handler cannot be added). Wake is
   level-triggered on LOW and hold-to-sleep leaves the button down, so without that wait
   the device wakes instantly and (being a non-`ESP_RST_POWERON` reset) skips the hold
   gate in `verify_wakeup_press()` — an on/off loop.

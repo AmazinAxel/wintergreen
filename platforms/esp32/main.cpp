@@ -6,6 +6,9 @@
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "font_manager.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
 #include "input.h"
 #include "WintergreenConfig.h"
 #include "wintergreen/Application.h"
@@ -32,11 +35,48 @@ static constexpr gpio_num_t kPowerPin = GPIO_NUM_3;
   esp_deep_sleep_start();
 }
 
+// Given by the power pin's rising edge while wait_power_release_() waits.
+static void power_release_isr_(void* arg) {
+  BaseType_t woken = pdFALSE;
+  xSemaphoreGiveFromISR(static_cast<SemaphoreHandle_t>(arg), &woken);
+  if (woken)
+    portYIELD_FROM_ISR();
+}
+
 // The wake source is level-triggered on LOW, so sleeping with the power button
 // still down would wake straight back up. Bounded, in case the pin is stuck.
+//
+// Blocks on the pin's rising edge rather than re-reading it every 10 ms, the
+// same way EInkDisplay::waitWhileBusy waits on BUSY: both callers run after
+// EInkDisplay::begin(), which installed the GPIO ISR service. The pin is
+// re-read after arming and after every edge, so a release before the handler
+// was in place, or contact bounce, costs one more check and nothing else. If
+// the handler cannot be added, it falls back to the old 10 ms re-read. The
+// interrupt is taken off again before returning: deep sleep's GPIO wake
+// configures the same pin.
 static void wait_power_release_() {
-  for (uint32_t waited = 0; waited < 5000 && gpio_get_level(kPowerPin) == 0; waited += 10)
-    vTaskDelay(pdMS_TO_TICKS(10));
+  if (gpio_get_level(kPowerPin) != 0)
+    return;
+  static SemaphoreHandle_t edge = xSemaphoreCreateBinary();
+  const bool armed = edge && gpio_set_intr_type(kPowerPin, GPIO_INTR_POSEDGE) == ESP_OK &&
+                     gpio_isr_handler_add(kPowerPin, power_release_isr_, edge) == ESP_OK &&
+                     gpio_intr_enable(kPowerPin) == ESP_OK;
+  const int64_t deadline_us = esp_timer_get_time() + 5000 * 1000;
+  while (gpio_get_level(kPowerPin) == 0) {
+    const int64_t left_us = deadline_us - esp_timer_get_time();
+    if (left_us <= 0)
+      break;
+    if (armed) {
+      // Ticks round up: a few ms left must not become a zero-tick spin.
+      const uint32_t left_ms = static_cast<uint32_t>((left_us + 999) / 1000);
+      xSemaphoreTake(edge, (left_ms + portTICK_PERIOD_MS - 1) / portTICK_PERIOD_MS);
+    } else {
+      vTaskDelay(pdMS_TO_TICKS(10));
+    }
+  }
+  gpio_intr_disable(kPowerPin);
+  gpio_isr_handler_remove(kPowerPin);
+  gpio_set_intr_type(kPowerPin, GPIO_INTR_DISABLE);
 }
 
 // On a clean power-on, require the power button to be held for at least
@@ -195,8 +235,9 @@ extern "C" void app_main(void) {
     // (ui_wake: input edges, the panel's BUSY edge, the sync / USB / clicker
     // tasks at each state change and spare hand-over), so a radio in flight no
     // longer keeps a 25 ms cadence; keep_awake() is a latch for the frame after
-    // a long wait. A clicker key down shortens the wait to exactly its hold
-    // deadline.
+    // a long wait. A key down waits for its next hold deadline, not frames
+    // (IScreen::hold_wait_ms); a clicker key down shortens the wait to exactly
+    // its hold deadline.
     uint32_t budget = app.idle_wait_ms(buf);
     const uint32_t hold = wg_clicker::hold_wait_ms();
     if (hold < (budget ? budget : runtime.target_frame_ms()))

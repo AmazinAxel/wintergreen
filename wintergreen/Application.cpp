@@ -171,6 +171,7 @@ void Application::update(const ButtonState& buttons, uint32_t dt_ms, DrawBuffer&
   if (!running_)
     return;
   buttons_down_ = buttons.current != 0;
+  power_down_ = buttons.is_down(Button::Power);
 
   // Dynamic frequency scaling: hold the CPU at 160 MHz while the UI is working,
   // let it idle at 80 MHz otherwise. Page layout and drawing take no PM lock of
@@ -315,6 +316,7 @@ void Application::update(const ButtonState& buttons, uint32_t dt_ms, DrawBuffer&
       buf.refresh();
     }
   }
+  top_changed_ = screen_mgr_.top() != top;
 
   // Card writes deferred off the transition path (persist_pending_). They go
   // out once input has been still for a moment and the panel is idle, so they
@@ -341,10 +343,34 @@ void Application::update(const ButtonState& buttons, uint32_t dt_ms, DrawBuffer&
 }
 
 uint32_t Application::idle_wait_ms(DrawBuffer& buf) const {
-  // A key down (hold-repeat timing, the power hold) and a queued transition
-  // keep the frame cadence; nothing else does.
-  if (!started_ || !running_ || buttons_down_ || power_armed_ || has_pending_transition())
+  // A queued transition keeps the frame cadence; nothing else does.
+  if (!started_ || !running_ || has_pending_transition())
     return 0;
+  uint32_t wait = UINT32_MAX;
+  // A key down is a deadline too, not a reason to run 25 ms frames: the next
+  // hold repeat or long press the top screen times (IScreen::hold_wait_ms), and
+  // the power key's hold-to-sleep. Its release, or any other press, ends the
+  // wait at once (the sampler's ui_wake on every debounced change).
+  if (buttons_down_) {
+    // A screen this frame put up has not seen the held key yet (screens pushed
+    // from a press inherit it, docs/architecture.md): one frame at cadence lets
+    // its holds start counting before there is a deadline to read.
+    if (top_changed_)
+      return 0;
+    const IScreen* top = screen_mgr_.top();
+    const uint32_t hold = top ? top->hold_wait_ms() : 0;
+    if (hold == 0)
+      return 0;  // that screen times something per frame: keep the cadence
+    wait = hold;
+  }
+  if (power_armed_) {
+    // Armed with the key already up (a tap inside one long frame): the next
+    // frame resolves it as Confirm, so it is due now, not at the hold deadline.
+    if (!power_down_)
+      return 0;
+    const uint32_t left = power_hold_ms_ < config::kHoldDelayMs ? config::kHoldDelayMs - power_hold_ms_ : 1;
+    wait = std::min(wait, left);
+  }
   // A running waveform does not keep the frame cadence either: the end of it
   // (BUSY falling) wakes the loop itself (epd.h busy_isr_ → ui_wake), so work
   // that waits for an idle panel — the reader's read-ahead, a battery sample,
@@ -352,10 +378,11 @@ uint32_t Application::idle_wait_ms(DrawBuffer& buf) const {
   // spent checking. Timers below are deadlines, not frames.
   const bool busy = buf.display().is_busy();
   auto due = [](uint32_t elapsed, uint32_t period) { return elapsed < period ? period - elapsed : 1; };
-  uint32_t wait = UINT32_MAX;
-  if (perf_idle_ms_ < kPerfHoldMs)
-    wait = due(perf_idle_ms_, kPerfHoldMs);  // releases the 160 MHz hold
-  if (persist_pending_ && !busy)
+  // The perf hold and the deferred card write both restart their quiet period
+  // on every frame a key is down, so neither can fall due before the release.
+  if (perf_idle_ms_ < kPerfHoldMs && !buttons_down_)
+    wait = std::min(wait, due(perf_idle_ms_, kPerfHoldMs));  // releases the 160 MHz hold
+  if (persist_pending_ && !busy && !buttons_down_)
     wait = std::min(wait, due(persist_quiet_ms_, kPersistQuietMs));
   if (!busy)
     wait = std::min(wait, due(battery_poll_ms_, kBatteryPollMs));
