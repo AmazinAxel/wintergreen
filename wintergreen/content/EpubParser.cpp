@@ -396,13 +396,13 @@ EpubError Epub::parse_opf(IZipFile& file, const std::string& opf_path, uint8_t* 
           XmlEvent text;
           if (reader.next_event(text) == XmlError::Ok && text.type == XmlEventType::Text) {
             if (metadata_.title.empty())
-              metadata_.title = normalize_whitespace(sv_to_string(text.content));
+              metadata_.title = normalize_whitespace(decode_entities(sv_to_string(text.content)));
           }
         } else if (sv_eq(ev.name, "dc:creator") || sv_eq(ev.name, "creator")) {
           XmlEvent text;
           if (reader.next_event(text) == XmlError::Ok && text.type == XmlEventType::Text) {
             if (!metadata_.author.has_value())
-              metadata_.author = normalize_whitespace(sv_to_string(text.content));
+              metadata_.author = normalize_whitespace(decode_entities(sv_to_string(text.content)));
           }
         } else if (sv_eq(ev.name, "dc:language") || sv_eq(ev.name, "language")) {
           XmlEvent text;
