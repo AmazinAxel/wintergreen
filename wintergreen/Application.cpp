@@ -170,6 +170,9 @@ void Application::update(const ButtonState& buttons, uint32_t dt_ms, DrawBuffer&
     start(buf, runtime);
   if (!running_)
     return;
+  // The frame that sees a release counts no quiet time: its dt was spent with
+  // the key down, up to a whole hold deadline (as HoldRepeat::tick's first frame).
+  const uint32_t quiet_dt = buttons_down_ ? 0 : dt_ms;
   buttons_down_ = buttons.current != 0;
   power_down_ = buttons.is_down(Button::Power);
 
@@ -187,7 +190,7 @@ void Application::update(const ButtonState& buttons, uint32_t dt_ms, DrawBuffer&
     perf_idle_ms_ = 0;
     runtime.set_performance_hold(true);
   } else if (perf_idle_ms_ < kPerfHoldMs) {
-    perf_idle_ms_ += dt_ms;
+    perf_idle_ms_ += quiet_dt;
     if (perf_idle_ms_ >= kPerfHoldMs)
       runtime.set_performance_hold(false);
   }
@@ -326,7 +329,7 @@ void Application::update(const ButtonState& buttons, uint32_t dt_ms, DrawBuffer&
   if (buttons.current != 0 || buttons.pressed_latch != 0)
     persist_quiet_ms_ = 0;
   else if (persist_quiet_ms_ < kPersistQuietMs)
-    persist_quiet_ms_ += dt_ms;
+    persist_quiet_ms_ += quiet_dt;
   if (persist_pending_ && persist_quiet_ms_ >= kPersistQuietMs && !buf.display().is_busy() &&
       !has_pending_transition())
     flush_persist();

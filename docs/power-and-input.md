@@ -142,7 +142,9 @@ deadline (`IScreen::hold_wait_ms()`: `HoldRepeat::wait_ms()` for list and reader
 HomeScreen adds the Back hold) and `Application` adds the power hold; the loop blocks until
 then, and the release or any other press ends the wait (the sampler gives `g_ui_wake` on
 every debounced change). The counting is unchanged: dt is still the measured frame, and
-the first down frame still adds nothing, so its deadline is the full `kHoldDelayMs`. Three
+the first down frame still adds nothing, so its deadline is the full `kHoldDelayMs`. Nor does
+the frame that sees the release count as quiet for the perf hold or the deferred card write:
+its dt was spent holding, up to a second. Three
 cases keep one frame at cadence: a screen put up this frame with a key still down
 (`top_changed_`, its holds have not started counting), a power tap that pressed and
 released inside one long frame (armed with the key up: resolves next frame), and any

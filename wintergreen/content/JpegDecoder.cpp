@@ -723,6 +723,8 @@ static const char* skip_block(BitReader& r, const HuffTable& dc_ht, const HuffTa
   if (r.error())
     return "jpeg: skip DC error";
   if (dc_size > 0) {
+    if (dc_size > 11)
+      return "jpeg: DC size > 11";
     uint32_t bits = r.read_bits(dc_size);
     dc_pred += extend_val(bits, dc_size);
   }

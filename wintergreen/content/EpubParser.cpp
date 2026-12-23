@@ -186,6 +186,32 @@ std::string Epub::resolve_path(const std::string& base_dir, const std::string& h
   return dir + path;
 }
 
+int Epub::find_href(const ZipReader& zip, const std::string& base_dir, const std::string& href) {
+  const auto locate = [&](const std::string& h) {
+    const std::string path = resolve_path(base_dir, h);
+    for (size_t i = 0; i < zip.entry_count(); ++i)
+      if (zip.entry(i).name == path)
+        return static_cast<int>(i);
+    return -1;
+  };
+  const int idx = locate(href);
+  if (idx >= 0 || href.find('%') == std::string::npos)
+    return idx;
+  const auto hex = [](char c) {
+    return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+  };
+  std::string dec;
+  for (size_t i = 0; i < href.size(); ++i) {
+    if (href[i] == '%' && i + 2 < href.size() && hex(href[i + 1]) >= 0 && hex(href[i + 2]) >= 0) {
+      dec += static_cast<char>(hex(href[i + 1]) * 16 + hex(href[i + 2]));
+      i += 2;
+    } else {
+      dec += href[i];
+    }
+  }
+  return locate(dec);
+}
+
 // ---------------------------------------------------------------------------
 // Container.xml parsing
 // ---------------------------------------------------------------------------
@@ -370,13 +396,13 @@ EpubError Epub::parse_opf(IZipFile& file, const std::string& opf_path, uint8_t* 
           XmlEvent text;
           if (reader.next_event(text) == XmlError::Ok && text.type == XmlEventType::Text) {
             if (metadata_.title.empty())
-              metadata_.title = normalize_whitespace(sv_to_string(text.content));
+              metadata_.title = normalize_whitespace(decode_entities(sv_to_string(text.content)));
           }
         } else if (sv_eq(ev.name, "dc:creator") || sv_eq(ev.name, "creator")) {
           XmlEvent text;
           if (reader.next_event(text) == XmlError::Ok && text.type == XmlEventType::Text) {
             if (!metadata_.author.has_value())
-              metadata_.author = normalize_whitespace(sv_to_string(text.content));
+              metadata_.author = normalize_whitespace(decode_entities(sv_to_string(text.content)));
           }
         } else if (sv_eq(ev.name, "dc:language") || sv_eq(ev.name, "language")) {
           XmlEvent text;
@@ -400,14 +426,7 @@ EpubError Epub::parse_opf(IZipFile& file, const std::string& opf_path, uint8_t* 
           auto mt_sv = ev.attrs.get("media-type");
 
           if (!id.empty() && !href.empty()) {
-            std::string full_path = root_dir_ + std::string(href.data, href.length);
-            int idx = -1;
-            for (size_t i = 0; i < zip_.entry_count(); ++i) {
-              if (zip_.entry(i).name == full_path) {
-                idx = static_cast<int>(i);
-                break;
-              }
-            }
+            const int idx = find_href(zip_, root_dir_, sv_to_string(href));
             uint32_t h = fnv1a(id.data, id.length);
             manifest.push_back({h, static_cast<int16_t>(idx)});
 
@@ -1273,12 +1292,12 @@ static EpubError parse_xhtml_events(XmlReader& reader, const CssStylesheet* inli
         auto rel = ev.attrs.get("rel");
         auto href = ev.attrs.get("href");
         if (sv_eq(rel, "stylesheet") && href.length > 0) {
-          std::string css_path = Epub::resolve_path(*css_ctx->base_dir, sv_to_string(href));
-          const CssStylesheet* s =
-              css_ctx->cache->get_or_load(*css_ctx->file, *css_ctx->zip, css_path, css_ctx->config,
-                                         css_ctx->chapter_start_gen,
-                                         css_ctx->work_buf, css_ctx->work_buf_size);
-          eff_ext.add(s);
+          const int idx = Epub::find_href(*css_ctx->zip, *css_ctx->base_dir, sv_to_string(href));
+          if (idx >= 0)
+            eff_ext.add(css_ctx->cache->get_or_load(*css_ctx->file, *css_ctx->zip,
+                                                    std::string(css_ctx->zip->entry(idx).name), css_ctx->config,
+                                                    css_ctx->chapter_start_gen, css_ctx->work_buf,
+                                                    css_ctx->work_buf_size));
         }
       } else if (sv_eq(ev.name, "body")) {
         break;
@@ -1320,18 +1339,15 @@ static EpubError parse_xhtml_events(XmlReader& reader, const CssStylesheet* inli
           if (!h_sv.empty()) {
             img_h = static_cast<uint16_t>(std::atoi(sv_to_string(h_sv).c_str()));
           }
-          std::string full_path = Epub::resolve_path(base_dir, src);
-          for (size_t i = 0; i < zip.entry_count(); ++i) {
-            if (zip.entry(i).name == full_path) {
-              if (parser.float_depth.has_value()) {
-                // Inside a float: store as pending inline image for text merge
-                parser.set_pending_inline_image(static_cast<uint16_t>(i), img_w, img_h);
-              } else {
-                parser.push_image(static_cast<uint16_t>(i), img_w, img_h);
-              }
-              found_image = true;
-              break;
+          const int idx = Epub::find_href(zip, base_dir, src);
+          if (idx >= 0) {
+            if (parser.float_depth.has_value()) {
+              // Inside a float: store as pending inline image for text merge
+              parser.set_pending_inline_image(static_cast<uint16_t>(idx), img_w, img_h);
+            } else {
+              parser.push_image(static_cast<uint16_t>(idx), img_w, img_h);
             }
+            found_image = true;
           }
         }
         // Fallback: use alt text if image not found (e.g. initial-cap floats)
