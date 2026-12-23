@@ -116,6 +116,10 @@ class Epub {
   // e.g. resolve_path("OEBPS/chapters/", "../images/test.jpg") → "OEBPS/images/test.jpg"
   static std::string resolve_path(const std::string& base_dir, const std::string& href);
 
+  // Zip entry index an href names, or -1. The name as written first, then
+  // percent-decoded: hrefs are URLs ("ch%201.xhtml"), zip names are not.
+  static int find_href(const ZipReader& zip, const std::string& base_dir, const std::string& href);
+
   // Returns the zip entry index of the cover image, or -1 if not found.
   int cover_zip_idx() const { return cover_idx_; }
 
