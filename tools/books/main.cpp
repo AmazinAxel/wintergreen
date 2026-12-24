@@ -673,8 +673,10 @@ bool reuse(const fs::path& src) {
   fs::create_directories(src, ec);
   std::printf("fetching %zu unread book(s) from %s\n", want.size(), kHost);
   std::fflush(stdout);
+  // Only *.epub at the top level is taken from the stream, whatever the host sends.
   const std::string cmd = ssh + "\"cd " + r + "/" + kEpubDir + " && tar -cf - -T -\" < '" + names.string() +
-                          "' | tar -C '" + src.string() + "' -xf -";
+                          "' | tar -C '" + src.string() +
+                          "' -xf - --no-same-permissions --anchored --wildcards --no-wildcards-match-slash '*.epub'";
   if (std::system(cmd.c_str()) != 0) {
     std::fprintf(stderr, "fetch failed\n");
     return false;
