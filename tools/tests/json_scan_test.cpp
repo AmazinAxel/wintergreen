@@ -1,13 +1,13 @@
 // Self-check for the hand-rolled JSON scanning in
-// platforms/esp32/wifi_sync.h. That code only ever parses replies from our own
-// server, but it runs on a device with no way to report a crash, so the
-// truncation loop at the bottom matters more than the happy path.
+// platforms/esp32/wifi_sync.h. It runs on a device with no way to report a
+// crash and the reply is plain HTTP, so the truncation loop and the refused
+// names matter more than the happy path.
 //
 // It cannot include wifi_sync.h (that pulls in ESP-IDF), so the "Tiny JSON
-// scanning" section (find_key_, parse_string_array_, append_escaped_) is
+// scanning" section (find_key_, safe_dir_, parse_string_array_, append_escaped_) is
 // extracted by line range. Re-extract if it moves:
 //
-//   sed -n '200,255p' platforms/esp32/wifi_sync.h > tools/tests/frag.inc
+//   sed -n '199,270p' platforms/esp32/wifi_sync.h > tools/tests/frag.inc
 //
 // Run:
 //   nix-shell -p gcc --run \
@@ -43,12 +43,14 @@ int main() {
   const std::string m = R"({})";
   assert(parse_string_array_(m, find_key_(m, "get")).empty());
 
-  // Escapes in a book name.
-  const std::string esc = R"({"get":["A \"quoted\" book","back\\slash"]})";
-  auto g2 = parse_string_array_(esc, find_key_(esc, "get"));
-  assert(g2.size() == 2);
-  assert(g2[0] == "A \"quoted\" book");
-  assert(g2[1] == "back\\slash");
+  // Names become paths on the card: anything but one plain component is
+  // dropped, and the rest of the array still reads.
+  const std::string bad =
+    R"({"get":["..",".","","../x","a/b","/etc",".wintergreen","A \"quoted\" book","back\\slash","well... actually"]})";
+  auto g2 = parse_string_array_(bad, find_key_(bad, "get"));
+  assert(g2.size() == 1 && g2[0] == "well... actually");
+  assert(!safe_dir_("tab\there") && !safe_dir_(std::string("nul\0in", 6)) && !safe_dir_("caf\xc3\xa9"));
+  assert(safe_dir_(std::string(127, 'a')) && !safe_dir_(std::string(128, 'a')));
 
   // Truncated input must terminate rather than run off the end.
   for (size_t n = 0; n < r.size(); ++n) {
@@ -104,14 +106,6 @@ int main() {
         in.push_back(static_cast<char>((x = x * 1103515245u + 12345u) >> 24));
       check_escape(in);
     }
-  }
-  // Escaped output reads back through the reply scanner too (\" and \\ only).
-  {
-    std::string arr = "{\"get\":[";
-    append_escaped_(arr, "A \"quoted\" back\\slash");
-    arr += "]}";
-    auto g = parse_string_array_(arr, find_key_(arr, "get"));
-    assert(g.size() == 1 && g[0] == "A \"quoted\" back\\slash");
   }
   std::printf("json ok\n");
 }

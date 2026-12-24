@@ -193,8 +193,7 @@ struct WifiGuard {
 // ── Tiny JSON scanning ─────────────────────────────────────────────────────
 //
 // The response has two known keys, each holding an array of strings. A JSON
-// library for that is a dependency to avoid; this is ~30 lines and only ever
-// sees output from our own server. The request's strings are written by
+// library for that is a dependency to avoid; this is ~30 lines. The request's strings are written by
 // append_escaped_ below. tools/tests/json_scan_test.cpp extracts this section.
 
 // Find `"key"` at the top level and return the offset just past its colon.
@@ -207,7 +206,22 @@ inline size_t find_key_(const std::string& s, const char* key) {
   return colon == std::string::npos ? std::string::npos : colon + 1;
 }
 
-// Strings out of the array starting at `pos`. Handles \" and \\ escapes only —
+// A folder name from the reply is used as a path on the card: one plain
+// component, never hidden or a parent. Plain HTTP on the LAN means the reply
+// may not be from our server (the server's own rule: booksync.js safeName).
+inline bool safe_dir_(const std::string& s) {
+  if (s.empty() || s.size() >= 128 || s[0] == '.')
+    return false;
+  for (const char c : s) {
+    const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == ' ' ||
+                    c == '.' || c == '_' || c == '-';
+    if (!ok)
+      return false;
+  }
+  return true;
+}
+
+// Safe strings (safe_dir_) out of the array starting at `pos`. Handles \" and \\ escapes only —
 // the server never emits anything else in a book directory name.
 inline std::vector<std::string> parse_string_array_(const std::string& s, size_t pos) {
   std::vector<std::string> out;
@@ -226,7 +240,8 @@ inline std::vector<std::string> parse_string_array_(const std::string& s, size_t
       item.push_back(s[i]);
     }
     ++i;  // closing quote
-    out.push_back(std::move(item));
+    if (safe_dir_(item))
+      out.push_back(std::move(item));
   }
   return out;
 }
