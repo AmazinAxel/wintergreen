@@ -151,6 +151,8 @@ ZipError ZipReader::open(IZipFile& file) {
       memcpy(&cde, cd_ptr + pos, sizeof(cde));
       if (cde.signature != kCentralDirEntrySig)
         return ZipError::InvalidSignature;
+      if (cde.filename_len > cd_size - pos - sizeof(cde))
+        return ZipError::InvalidData;
       total_name_bytes += cde.filename_len;
       pos += sizeof(cde) + cde.filename_len + cde.extra_len + cde.comment_len;
     }
@@ -410,6 +412,7 @@ ZipError ZipEntryInput::open(IZipFile& file, const ZipEntry& entry, uint8_t* wor
   in_buf_size_ = 0;
   in_buf_ofs_ = 0;
   in_remaining_ = entry.compressed_size;
+  out_remaining_ = entry.uncompressed_size;
   dict_ofs_ = 0;
   out_start_ = 0;
   out_avail_ = 0;
@@ -496,6 +499,12 @@ size_t ZipEntryInput::read(void* buf, size_t max_size) {
         tinfl_decompress(decomp, in_buf_ + in_buf_ofs_, &in_bytes, dict_, dict_ + dict_ofs_, &out_bytes, flags);
 
     in_buf_ofs_ += in_bytes;
+
+    if (out_bytes >= out_remaining_) {
+      out_bytes = out_remaining_;
+      done_ = true;
+    }
+    out_remaining_ -= out_bytes;
 
     if (out_bytes > 0) {
       out_start_ = dict_ofs_;

@@ -32,6 +32,14 @@ device does not need to be. lwIP's resolver already does the client half:
 send a one-shot query to 224.0.0.251:5353 for any name ending `.local`, and a legacy-unicast
 responder (Avahi on the Pi) answers it directly. Not yet confirmed on hardware.
 
+**The LAN can read and answer it.** Plain HTTP: whoever is on the same network sees the
+token during a sync, and can pose as the server by answering the mDNS query (or ARP). So
+nothing in a reply is trusted as a path: a folder name that is not one plain component
+(`safe_dir_`, the server's `safeName` rule) is dropped. A literal IP in `syncServer`, with a
+DHCP reservation, leaves no name to spoof. What a forged sync can still do: feed the reader a
+WGB, whose baked pages are drawn unchecked. TLS would close it at ~1-2 s per sync and ~40 KB
+of RAM the radio needs; not done. Give the reader its own `BOOKSYNC_TOKEN`, used nowhere else.
+
 Resolution is: literal IP in config → IP cached in NVS (stored with the name it came from,
 so editing `syncServer` never reuses the old address) → `getaddrinfo`. **The cache is a
 hint.** It was once trusted forever: when the server's lease moved, every sync failed and

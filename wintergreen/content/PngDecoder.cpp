@@ -403,7 +403,7 @@ ImageError decode_png_from_entry(IZipFile& file, const ZipEntry& entry, uint16_t
     return ImageError::InvalidData;
   if (interlace != 0 && interlace != 1)
     return ImageError::UnsupportedFormat;
-  if (hdr.src_width * hdr.src_height > kMaxPixels)
+  if (uint64_t(hdr.src_width) * hdr.src_height > kMaxPixels)
     return ImageError::TooLarge;
 
   // Validate colour type + bit depth combination
@@ -696,7 +696,7 @@ ImageError decode_png_from_entry(IZipFile& file, const ZipEntry& entry, uint16_t
       }
 
       dict_pos_a7 += out_bytes_a7;
-      if (status_a7 == TINFL_STATUS_DONE)
+      if (status_a7 == TINFL_STATUS_DONE || cur_pass >= 7)
         break;
       if (status_a7 < TINFL_STATUS_DONE)
         return ImageError::InvalidData;
@@ -811,7 +811,7 @@ ImageError decode_png_from_entry(IZipFile& file, const ZipEntry& entry, uint16_t
     {
       const uint8_t* src = lz_dict.get() + write_pos;
       size_t remaining = out_bytes;
-      while (remaining > 0) {
+      while (remaining > 0 && src_y < src_h) {
         size_t chunk = std::min(remaining, row_total - row_pos);
         std::memcpy(row_buf.get() + row_pos, src, chunk);
         row_pos += chunk;
@@ -848,8 +848,8 @@ ImageError decode_png_from_entry(IZipFile& file, const ZipEntry& entry, uint16_t
 
     dict_pos += out_bytes;
 
-    if (status == TINFL_STATUS_DONE)
-      break;
+    if (status == TINFL_STATUS_DONE || src_y >= src_h)
+      break;  // all rows in: a corrupt stream can go on forever (ZipReader.h)
     if (status < TINFL_STATUS_DONE)
       return ImageError::InvalidData;  // decompression error
     if (status == TINFL_STATUS_NEEDS_MORE_INPUT && !has_more && in_avail == 0)

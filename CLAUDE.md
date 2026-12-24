@@ -11,7 +11,7 @@ Mostly negative knowledge: hardware-tested failures. "Don't" = cost a debug sess
 | `docs/display.md` | refresh latency, paging, spare framebuffer, gray reader pages, panel health | every `EInkDisplay` entry starts `wakeIfNeeded(); waitWhileBusy();` (BUSY falling-edge ISR, not tick poll); SD shares SPI2 → `wait_panel_idle()` before card access; keep half-refresh `0x5A` temp write; no idle rail power-down; device never lays out: page = one baked display list read into `ReaderScreen::page_buf_`, both neighbours read ahead into `ahead_[2]` on the first idle frame (never under a waveform; every card read waits the panel); custom Turn LUT for reader pages only (`GrayPage`), every other screen OTP 1-bit (custom LUT elsewhere ghosted, reverted `a83a0f3`); `gray_fire` never LUT_LOAD; leaving a gray page → `GrayPage::handoff` rewrites RED before the OTP update; OTP update / controller init → `turn_loaded_ = false`; panel transactions queued (HW CS): `finish_writes()` before any polled send, card access, fire; gray send pairs alternate per window sent, not per strip |
 | `docs/architecture.md` | screens, stack, home/list/quick menu, sorting | `ScreenManager::pop()` keeps last screen; screens pushed from press inherit held button; no `std::sort` (34 KB) |
 | `docs/bluetooth.md` | BLE clicker host, heap | raw NimBLE, no esp_hidh (removed): encrypt, then own CCCD writes, keys = notifications in `conn_cb`; `L2CAP_UPDATE_REQ` has null `self_params` (edit `peer_params`); waits on events only (event group); NimBLE never torn down; never `esp_bt_controller_deinit` (clicker gone till reboot); nothing freed for radios (index, page buffer stay; spare only lent to sync downloads, see docs/sync.md) |
-| `docs/sync.md` | NAS sync over HTTP | radio teardown scope-bound (`WifiGuard`); never call saving `BookIndex` mutators per book; downloads → `.tmp`, must match Content-Length, resume via Range; all buttons dead while syncing; download serial (writer task measured no faster, single core); clicker dropped via `begin_sync()`, reconnected by `wg_sync::poll()` |
+| `docs/sync.md` | NAS sync over HTTP | radio teardown scope-bound (`WifiGuard`); never call saving `BookIndex` mutators per book; downloads → `.tmp`, must match Content-Length, resume via Range; folder names in the reply pass `safe_dir_`; all buttons dead while syncing; download serial (writer task measured no faster, single core); clicker dropped via `begin_sync()`, reconnected by `wg_sync::poll()` |
 | `docs/content.md` | EPUB→WGB, WGB/WGF formats, books on card, fonts, size budget | no magic/version in any format (WGB, WGF, WGFS, MGR2, index); WGF layout change = regenerate assets same commit; font bundle / `TextLayout` / `PageGeometry.h` / hyphenation change = rebake library same commit (pages fully baked to display lists, unchecked); covers beside literal `book.wgb`; font presets mirror `make_font.py --sizes` |
 | `docs/history.md` | open, rejected, removed | don't resurrect without asking |
 
@@ -75,7 +75,7 @@ A session can write nothing: same book, read, sleep → `mark_opened` / `set_pro
 |---|---|---|
 | `WG_BLUETOOTH_PAGE_TURNER` | defined | `#define`, clicker MAC `"AA:BB:CC:DD:EE:FF"`. Undefined = no NimBLE, no quick-menu row. |
 | `WG_WIFI_SYNC` | defined | `#define`. Undefined drops Wi-Fi, lwIP, `esp_http_client` and the book list's Sync row. |
-| `kWifiName` / `kWifiPassword` / `syncServer` | `""` | Read by `platforms/esp32/wifi_sync.h`. `syncServer`: literal IP, router-DNS name, or `.local` (lwIP one-shot mDNS query, `CONFIG_LWIP_DNS_SUPPORT_MDNS_QUERIES`; no `esp_mdns`). Resolved IP cached in NVS per name; failed sync re-resolves once. |
+| `kWifiName` / `kWifiPassword` / `syncServer` | `""` | Read by `platforms/esp32/wifi_sync.h`. `syncServer`: literal IP, router-DNS name, or `.local` (lwIP one-shot mDNS query, `CONFIG_LWIP_DNS_SUPPORT_MDNS_QUERIES`; no `esp_mdns`). Resolved IP cached in NVS per name; failed sync re-resolves once. Prefer the IP: a name can be answered by anyone on the LAN (docs/sync.md). |
 | `kSyncToken` | `""` | `Authorization: Bearer` on every sync request (homelab `BOOKSYNC_TOKEN`); `""` sends none. `wifi_sync.h` `sync_once_()`. |
 | `kAutoSleepMinutes` | `1` | `Application::update`. Quick-menu "Longer autosleep" → 5 min until next sleep (`long_sleep_`, never saved; row hidden while on). |
 | `kHoldDelayMs` | `250` | Hold before nav auto-repeat; also power hold before sleep. < ~250 ms tap reads as two. |
@@ -261,7 +261,7 @@ nix shell nixpkgs#gcc nixpkgs#cmake nixpkgs#gnumake -c tools/tests/run.sh ~/book
 
 | Test | Covers |
 |---|---|
-| `json_scan_test.cpp` | sync reply scanner, every truncation of a valid reply; request string escaping (every byte, control chars) |
+| `json_scan_test.cpp` | sync reply scanner, every truncation of a valid reply, folder names that are not one plain path component dropped; request string escaping (every byte, control chars) |
 | `baked_line_test.cpp` | `GrayPage` page = independent 3-level per-pixel render of the PageContent: every font/style/valign, long words, rules, images, bar, both rotations, real reader font + kept planes = glass |
 | `gray_page_test.cpp` | `DrawBuffer` + `GrayPage` on a simulated controller (`gray_sim.h`, OTP + Turn semantics, queued windows applied late): random turns / OTP screens / repeats from a garbage glass; glass = intent after every update (handoff), no white/gray re-driven, unchanged page sends nothing (dirty strips) |
 | `hold_wait_test.cpp` | `HoldRepeat::wait_ms`: a loop sleeping to each deadline (tick round-up, frame work) fires the 25 ms cadence's repeats, never early, ≤1 tick late; never 0 while held, `UINT32_MAX` when not |
@@ -272,4 +272,5 @@ nix shell nixpkgs#gcc nixpkgs#cmake nixpkgs#gnumake -c tools/tests/run.sh ~/book
 | `blank_para_test.cpp` | empty paragraphs |
 | `stretch_lut_test.cpp` | cover scaler stretch tables |
 | `blit_test.cpp` | `DrawBuffer::blit_1bit` / `blit_1bit_cols` + glyph ink (column-major in portrait) vs per-pixel reference, both rotations, all clipping |
+| `decode_test.cpp` | JPEG decoder: scan range, table ids, sampling factors out of bounds, 30k mutated headers; PNG and zip entry on a deflate stream that never ends |
 | `labels_test.cpp` | `books` keep/drop heuristics (`tidy`, matter/junk, `key`, `slug`); labels raw, no chapter-number parsing |
