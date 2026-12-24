@@ -272,4 +272,5 @@ nix shell nixpkgs#gcc nixpkgs#cmake nixpkgs#gnumake -c tools/tests/run.sh ~/book
 | `blank_para_test.cpp` | empty paragraphs |
 | `stretch_lut_test.cpp` | cover scaler stretch tables |
 | `blit_test.cpp` | `DrawBuffer::blit_1bit` / `blit_1bit_cols` + glyph ink (column-major in portrait) vs per-pixel reference, both rotations, all clipping |
+| `jpeg_test.cpp` | JPEG decoder: scan range, table ids, sampling factors out of bounds, 30k mutated headers |
 | `labels_test.cpp` | `books` keep/drop heuristics (`tidy`, matter/junk, `key`, `slug`); labels raw, no chapter-number parsing |

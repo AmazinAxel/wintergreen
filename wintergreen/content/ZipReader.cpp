@@ -151,6 +151,8 @@ ZipError ZipReader::open(IZipFile& file) {
       memcpy(&cde, cd_ptr + pos, sizeof(cde));
       if (cde.signature != kCentralDirEntrySig)
         return ZipError::InvalidSignature;
+      if (cde.filename_len > cd_size - pos - sizeof(cde))
+        return ZipError::InvalidData;
       total_name_bytes += cde.filename_len;
       pos += sizeof(cde) + cde.filename_len + cde.extra_len + cde.comment_len;
     }

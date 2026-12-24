@@ -403,7 +403,7 @@ ImageError decode_png_from_entry(IZipFile& file, const ZipEntry& entry, uint16_t
     return ImageError::InvalidData;
   if (interlace != 0 && interlace != 1)
     return ImageError::UnsupportedFormat;
-  if (hdr.src_width * hdr.src_height > kMaxPixels)
+  if (uint64_t(hdr.src_width) * hdr.src_height > kMaxPixels)
     return ImageError::TooLarge;
 
   // Validate colour type + bit depth combination

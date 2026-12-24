@@ -119,7 +119,6 @@ struct JpegState {
   uint8_t scan_num_comp = 0;
   uint8_t scan_order[MAX_COMP] = {};
   bool progressive = false;
-  uint8_t scan_ss = 0;
   uint8_t scan_se = 63;
   uint8_t scan_al = 0;
 };
@@ -181,8 +180,10 @@ static const char* parse_sof(const uint8_t* seg, size_t len, JpegState& st, bool
     st.comp[i].h_samp = samp >> 4;
     st.comp[i].v_samp = samp & 0x0F;
     st.comp[i].qt_idx = seg[8 + i * 3];
-    if (!st.comp[i].h_samp || !st.comp[i].v_samp)
-      return "jpeg: zero sampling factor";
+    if (!st.comp[i].h_samp || !st.comp[i].v_samp || st.comp[i].h_samp > 4 || st.comp[i].v_samp > 4)
+      return "jpeg: bad sampling factor";
+    if (st.comp[i].qt_idx >= 4)
+      return "jpeg: SOF quant table OOB";
     if (st.comp[i].h_samp > st.max_h)
       st.max_h = st.comp[i].h_samp;
     if (st.comp[i].v_samp > st.max_v)
@@ -294,6 +295,8 @@ static const char* parse_sos(const uint8_t* seg, size_t len, JpegState& st) {
   for (int sci = 0; sci < st.scan_num_comp; ++sci) {
     uint8_t cs = seg[1 + sci * 2];
     uint8_t td_ta = seg[2 + sci * 2];
+    if ((td_ta >> 4) >= 4 || (td_ta & 0x0F) >= 4)
+      return "jpeg: SOS huffman table OOB";
     bool found = false;
     for (int j = 0; j < st.num_comp; ++j) {
       if (st.comp[j].id == cs) {
@@ -307,10 +310,17 @@ static const char* parse_sos(const uint8_t* seg, size_t len, JpegState& st) {
     if (!found)
       return "jpeg: SOS unknown component";
   }
+  if (!st.progressive) {
+    // One full scan by definition; libjpeg ignores wrong values here too.
+    st.scan_se = 63;
+    st.scan_al = 0;
+    return nullptr;
+  }
   size_t off = 1 + static_cast<size_t>(st.scan_num_comp) * 2;
-  st.scan_ss = seg[off];
   st.scan_se = seg[off + 1];
   st.scan_al = seg[off + 2] & 0x0F;
+  if (seg[off] != 0 || st.scan_se > 63 || st.scan_al > 13)
+    return "jpeg: SOS bad spectral range";
   return nullptr;
 }
 
@@ -653,7 +663,7 @@ static uint8_t huff_decode(BitReader& r, const HuffTable& t) {
     if (code <= t.maxcode[bl]) {
       r.drop(bl);
       int32_t idx = t.valptr[bl] + code - t.mincode[bl];
-      return t.values[static_cast<uint16_t>(idx)];
+      return t.values[static_cast<uint8_t>(idx)];
     }
   }
   // No valid code — signal error via stash (will surface as 0-bits)
@@ -671,6 +681,15 @@ static int32_t extend_val(uint32_t bits, uint8_t size) {
 // Block decoding
 // ---------------------------------------------------------------------------
 
+// Sums and products of coefficients wrap (uint32_t): a real image stays far
+// inside 32 bits, a corrupt one may be garbage but not undefined behaviour.
+static int32_t wrap_add(int32_t a, int32_t b) {
+  return static_cast<int32_t>(static_cast<uint32_t>(a) + static_cast<uint32_t>(b));
+}
+static int32_t dequant(int32_t v, uint8_t al, uint16_t q) {
+  return static_cast<int32_t>(static_cast<uint32_t>(v) * (static_cast<uint32_t>(q) << al));
+}
+
 // blk must arrive all zero; on success last_k is the highest zigzag index
 // written, so the caller can clear just blk[ZZ[0..last_k]] afterwards.
 static const char* decode_block(BitReader& r, const HuffTable& dc_ht, const HuffTable& ac_ht, int32_t& dc_pred,
@@ -684,9 +703,9 @@ static const char* decode_block(BitReader& r, const HuffTable& dc_ht, const Huff
     if (dc_size > 11)
       return "jpeg: DC size > 11";
     uint32_t bits = r.read_bits(dc_size);
-    dc_pred += extend_val(bits, dc_size);
+    dc_pred = wrap_add(dc_pred, extend_val(bits, dc_size));
   }
-  blk[0] = dc_pred * (1 << al) * static_cast<int32_t>(qt[0]);
+  blk[0] = dequant(dc_pred, al, qt[0]);
 
   if (se > 0) {
     int k = 1;
@@ -709,7 +728,7 @@ static const char* decode_block(BitReader& r, const HuffTable& dc_ht, const Huff
           return "jpeg: AC index overflow";
         uint32_t bits = r.read_bits(size);
         int32_t val = extend_val(bits, size);
-        blk[ZZ[k]] = val * (1 << al) * static_cast<int32_t>(qt[k]);
+        blk[ZZ[k]] = dequant(val, al, qt[k]);
         last_k = k;
         ++k;
       }
@@ -726,7 +745,7 @@ static const char* skip_block(BitReader& r, const HuffTable& dc_ht, const HuffTa
     if (dc_size > 11)
       return "jpeg: DC size > 11";
     uint32_t bits = r.read_bits(dc_size);
-    dc_pred += extend_val(bits, dc_size);
+    dc_pred = wrap_add(dc_pred, extend_val(bits, dc_size));
   }
   if (se > 0) {
     int k = 1;
@@ -754,8 +773,8 @@ static const char* skip_block(BitReader& r, const HuffTable& dc_ht, const HuffTa
 // IDCT (IJG ISLOW, two-pass row + col)
 // ---------------------------------------------------------------------------
 
-static inline int32_t idct_descale(int32_t x, int32_t n) {
-  return (x + (1 << (n - 1))) >> n;
+static inline int32_t idct_descale(uint32_t x, int32_t n) {
+  return static_cast<int32_t>(x + (1u << (n - 1))) >> n;
 }
 static inline uint8_t idct_clamp(int32_t x) {
   return static_cast<uint8_t>(x < 0 ? 0 : (x > 255 ? 255 : x));
@@ -768,28 +787,28 @@ static void idct(const int32_t block[64], uint8_t* out, size_t stride) {
   // Row pass
   for (int row = 0; row < 8; ++row) {
     const int b = row * 8;
-    int32_t d0 = block[b], d1 = block[b + 1], d2 = block[b + 2], d3 = block[b + 3];
-    int32_t d4 = block[b + 4], d5 = block[b + 5], d6 = block[b + 6], d7 = block[b + 7];
+    uint32_t d0 = block[b], d1 = block[b + 1], d2 = block[b + 2], d3 = block[b + 3];
+    uint32_t d4 = block[b + 4], d5 = block[b + 5], d6 = block[b + 6], d7 = block[b + 7];
 
     if (!d1 && !d2 && !d3 && !d4 && !d5 && !d6 && !d7) {
-      int32_t dc = d0 * (1 << IDCT_P1);
+      int32_t dc = static_cast<int32_t>(d0 << IDCT_P1);
       ws[b] = ws[b + 1] = ws[b + 2] = ws[b + 3] = ws[b + 4] = ws[b + 5] = ws[b + 6] = ws[b + 7] = dc;
       continue;
     }
 
-    int32_t z1 = (d2 + d6) * F0541;
-    int32_t tmp2 = z1 + d6 * (-F1847);
-    int32_t tmp3 = z1 + d2 * F0765;
-    int32_t tmp0 = (d0 + d4) * (1 << IDCT_CB);
-    int32_t tmp1 = (d0 - d4) * (1 << IDCT_CB);
-    int32_t t10 = tmp0 + tmp3, t13 = tmp0 - tmp3;
-    int32_t t11 = tmp1 + tmp2, t12 = tmp1 - tmp2;
+    uint32_t z1 = (d2 + d6) * F0541;
+    uint32_t tmp2 = z1 + d6 * (-F1847);
+    uint32_t tmp3 = z1 + d2 * F0765;
+    uint32_t tmp0 = (d0 + d4) * (1u << IDCT_CB);
+    uint32_t tmp1 = (d0 - d4) * (1u << IDCT_CB);
+    uint32_t t10 = tmp0 + tmp3, t13 = tmp0 - tmp3;
+    uint32_t t11 = tmp1 + tmp2, t12 = tmp1 - tmp2;
 
-    int32_t zz1 = d7 + d1, zz2 = d5 + d3, zz3 = d7 + d3, zz4 = d5 + d1;
-    int32_t z5 = (zz3 + zz4) * F1175;
-    int32_t o0 = d7 * F0298, o1 = d5 * F2053, o2 = d3 * F3072, o3 = d1 * F1501;
-    int32_t s1 = zz1 * (-F0899), s2 = zz2 * (-F2562);
-    int32_t s3 = zz3 * (-F1961) + z5, s4 = zz4 * (-F0390) + z5;
+    uint32_t zz1 = d7 + d1, zz2 = d5 + d3, zz3 = d7 + d3, zz4 = d5 + d1;
+    uint32_t z5 = (zz3 + zz4) * F1175;
+    uint32_t o0 = d7 * F0298, o1 = d5 * F2053, o2 = d3 * F3072, o3 = d1 * F1501;
+    uint32_t s1 = zz1 * (-F0899), s2 = zz2 * (-F2562);
+    uint32_t s3 = zz3 * (-F1961) + z5, s4 = zz4 * (-F0390) + z5;
     o0 += s1 + s3;
     o1 += s2 + s4;
     o2 += s2 + s3;
@@ -808,8 +827,8 @@ static void idct(const int32_t block[64], uint8_t* out, size_t stride) {
 
   // Column pass
   for (int col = 0; col < 8; ++col) {
-    int32_t d0 = ws[col], d1 = ws[col + 8], d2 = ws[col + 16], d3 = ws[col + 24];
-    int32_t d4 = ws[col + 32], d5 = ws[col + 40], d6 = ws[col + 48], d7 = ws[col + 56];
+    uint32_t d0 = ws[col], d1 = ws[col + 8], d2 = ws[col + 16], d3 = ws[col + 24];
+    uint32_t d4 = ws[col + 32], d5 = ws[col + 40], d6 = ws[col + 48], d7 = ws[col + 56];
 
     if (!d1 && !d2 && !d3 && !d4 && !d5 && !d6 && !d7) {
       uint8_t v = idct_clamp(idct_descale(d0, IDCT_P1 + 3) + 128);
@@ -818,19 +837,19 @@ static void idct(const int32_t block[64], uint8_t* out, size_t stride) {
       continue;
     }
 
-    int32_t z1 = (d2 + d6) * F0541;
-    int32_t tmp2 = z1 + d6 * (-F1847);
-    int32_t tmp3 = z1 + d2 * F0765;
-    int32_t tmp0 = (d0 + d4) * (1 << IDCT_CB);
-    int32_t tmp1 = (d0 - d4) * (1 << IDCT_CB);
-    int32_t t10 = tmp0 + tmp3, t13 = tmp0 - tmp3;
-    int32_t t11 = tmp1 + tmp2, t12 = tmp1 - tmp2;
+    uint32_t z1 = (d2 + d6) * F0541;
+    uint32_t tmp2 = z1 + d6 * (-F1847);
+    uint32_t tmp3 = z1 + d2 * F0765;
+    uint32_t tmp0 = (d0 + d4) * (1u << IDCT_CB);
+    uint32_t tmp1 = (d0 - d4) * (1u << IDCT_CB);
+    uint32_t t10 = tmp0 + tmp3, t13 = tmp0 - tmp3;
+    uint32_t t11 = tmp1 + tmp2, t12 = tmp1 - tmp2;
 
-    int32_t zz1 = d7 + d1, zz2 = d5 + d3, zz3 = d7 + d3, zz4 = d5 + d1;
-    int32_t z5 = (zz3 + zz4) * F1175;
-    int32_t o0 = d7 * F0298, o1 = d5 * F2053, o2 = d3 * F3072, o3 = d1 * F1501;
-    int32_t s1 = zz1 * (-F0899), s2 = zz2 * (-F2562);
-    int32_t s3 = zz3 * (-F1961) + z5, s4 = zz4 * (-F0390) + z5;
+    uint32_t zz1 = d7 + d1, zz2 = d5 + d3, zz3 = d7 + d3, zz4 = d5 + d1;
+    uint32_t z5 = (zz3 + zz4) * F1175;
+    uint32_t o0 = d7 * F0298, o1 = d5 * F2053, o2 = d3 * F3072, o3 = d1 * F1501;
+    uint32_t s1 = zz1 * (-F0899), s2 = zz2 * (-F2562);
+    uint32_t s3 = zz3 * (-F1961) + z5, s4 = zz4 * (-F0390) + z5;
     o0 += s1 + s3;
     o1 += s2 + s4;
     o2 += s2 + s3;
@@ -854,7 +873,7 @@ static void emit_block(int32_t block[64], int last_k, uint8_t* out, size_t strid
   if (last_k == 0) {
     // DC only: exactly what idct() gives, since every row and column of it
     // takes the all-AC-zero shortcut there.
-    const uint8_t v = idct_clamp(idct_descale(block[0] * (1 << IDCT_P1), IDCT_P1 + 3) + 128);
+    const uint8_t v = idct_clamp(idct_descale(static_cast<uint32_t>(block[0]) << IDCT_P1, IDCT_P1 + 3) + 128);
     for (int row = 0; row < 8; ++row)
       std::memset(out + row * stride, v, 8);
     block[0] = 0;
