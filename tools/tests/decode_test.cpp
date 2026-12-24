@@ -1,8 +1,12 @@
-// JpegDecoder on hostile headers: a scan range past the 64 coefficients, table
-// ids past the four tables and absurd sampling factors used to index off the
-// end of the block (a stack write), the zigzag table and the table arrays.
-// EPUBs come from anywhere, so every byte of a JPEG is untrusted. The mutation
-// loop at the end is deterministic; ASan/UBSan (run.sh) do the judging.
+// The image and zip decoders on hostile input. JPEG headers: a scan range past
+// the 64 coefficients, table ids past the four tables and absurd sampling
+// factors used to index off the end of the block (a stack write), the zigzag
+// table and the table arrays.
+// PNG and zip entries: a deflate block with an empty code table makes tinfl
+// emit zeros forever. EPUBs come from anywhere, so every byte is untrusted. The
+// mutation loop is deterministic; ASan/UBSan (run.sh) do the judging.
+#include <unistd.h>
+
 #include <algorithm>
 #include <cassert>
 #include <cstdint>
@@ -70,7 +74,46 @@ static Bytes jpeg(const Header& h, uint8_t fill) {
   return j;
 }
 
+// One non-final dynamic block, every literal/length code absent, then padding.
+static const Bytes kEndless = {0x04, 0x00, 0x80, 0xC0, 0x5F, 0x1B, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+
+static Bytes endless_png(uint8_t interlace) {
+  Bytes p = {0x89, 'P', 'N', 'G', 13, 10, 26, 10, 0, 0, 0, 13, 'I', 'H', 'D', 'R',
+             0,    0,   0,   8,   0,  0,  0,  8,  8, 0, 0, 0,  interlace, 0, 0, 0, 0};
+  const Bytes idat = {0, 0, 0, static_cast<uint8_t>(kEndless.size() + 2), 'I', 'D', 'A', 'T', 0x78, 0x01};
+  p.insert(p.end(), idat.begin(), idat.end());
+  p.insert(p.end(), kEndless.begin(), kEndless.end());
+  p.insert(p.end(), 4, 0);  // CRC
+  return p;
+}
+
+static void endless_streams() {
+  for (uint8_t interlace : {0, 1}) {
+    const Bytes png = endless_png(interlace);
+    MemZip zip(png);
+    ZipEntry e;
+    e.compressed_size = e.uncompressed_size = static_cast<uint32_t>(png.size());
+    DecodedImage img;
+    assert(decode_png_from_entry(zip, e, 8, 8, img) == ImageError::Ok && img.height == 8);
+  }
+  MemZip zip(kEndless);
+  ZipEntry e;
+  e.compression = 8;
+  e.compressed_size = static_cast<uint32_t>(kEndless.size());
+  e.uncompressed_size = 100000;
+  Bytes work(ZipEntryInput::kMinWorkBufSize), buf(4096);
+  ZipEntryInput in;
+  assert(in.open(zip, e, work.data(), work.size()) == ZipError::Ok);
+  size_t total = 0;
+  while (const size_t n = in.read(buf.data(), buf.size()))
+    total += n;
+  assert(total == e.uncompressed_size);
+}
+
 int main() {
+  alarm(60);  // a decoder that never returns
+  endless_streams();
+
   constexpr uint8_t kEob = 0x55;  // 0 10 ...: DC 0, end of block
   constexpr uint8_t kRun = 0x00;  // a coefficient at every index, up to Se
   Header h;
@@ -123,5 +166,5 @@ int main() {
         std::memcpy(&j[i + 5], dims, 4);
     decode(j);
   }
-  std::printf("jpeg ok\n");
+  std::printf("decode ok\n");
 }

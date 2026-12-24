@@ -161,6 +161,9 @@ class ZipEntryInput : public IXmlInput {
   size_t in_buf_size_ = 0;
   size_t in_buf_ofs_ = 0;
   size_t in_remaining_ = 0;
+  // Output still owed by the entry's size. tinfl emits zeros forever, reading
+  // nothing, on a block whose code table is empty: the stream must be cut here.
+  size_t out_remaining_ = 0;
 
   size_t dict_ofs_ = 0;
   size_t out_start_ = 0;
