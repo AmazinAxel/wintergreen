@@ -22,6 +22,8 @@ namespace books {
 
 namespace {
 
+constexpr mz_uint64 kMaxText = 32u << 20;  // one OPF, TOC or chapter file
+
 mz_zip_archive* Z(void* p) {
   return static_cast<mz_zip_archive*>(p);
 }
@@ -131,6 +133,9 @@ Review::~Review() {
 bool Review::read_entry(const std::string& name, std::string& out) const {
   const int idx = mz_zip_reader_locate_file(Z(zip_), name.c_str(), nullptr, MZ_ZIP_FLAG_CASE_SENSITIVE);
   if (idx < 0)
+    return false;
+  mz_zip_archive_file_stat st;
+  if (!mz_zip_reader_file_stat(Z(zip_), static_cast<mz_uint>(idx), &st) || st.m_uncomp_size > kMaxText)
     return false;
   size_t n = 0;
   void* p = mz_zip_reader_extract_to_heap(Z(zip_), static_cast<mz_uint>(idx), &n, 0);

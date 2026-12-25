@@ -133,6 +133,9 @@ ZipError ZipReader::open(IZipFile& file) {
   // that did ~2×N individual reads/seeks — catastrophically slow over SPI/SD.
   const uint32_t cd_size = eocd.central_dir_size;
   const int64_t cd_start = eocd.central_dir_offset;
+  file.seek(0, SEEK_END);
+  if (cd_start + cd_size > file.tell())
+    return ZipError::InvalidData;
   file.seek(cd_start, SEEK_SET);
 
   std::vector<uint8_t> cd_buf(cd_size);
@@ -169,7 +172,8 @@ ZipError ZipReader::open(IZipFile& file) {
     pos += sizeof(cde);
 
     // Copy filename into blob.
-    memcpy(name_blob_.data() + blob_offset, cd_ptr + pos, cde.filename_len);
+    if (cde.filename_len)
+      memcpy(name_blob_.data() + blob_offset, cd_ptr + pos, cde.filename_len);
     pos += cde.filename_len + cde.extra_len + cde.comment_len;
 
     ZipEntry entry;
@@ -220,6 +224,8 @@ ZipError ZipReader::extract(IZipFile& file, const ZipEntry& entry, std::vector<u
 
 ZipError ZipReader::extract(IZipFile& file, const ZipEntry& entry, std::vector<uint8_t>& out, uint8_t* work_buf,
                             size_t work_buf_size) const {
+  if (entry.uncompressed_size > kMaxExtract)
+    return ZipError::OutOfMemory;
   out.resize(entry.uncompressed_size);
   if (entry.uncompressed_size == 0)
     return ZipError::Ok;
