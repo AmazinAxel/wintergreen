@@ -171,7 +171,7 @@ tools/
   check_font.py            validate bundle, ASCII-render sample
   make_sleep_image.py      PNG → MGR2
   merge-bin.sh             single flash-at-0x0 release image
-  books/                   `books` (flake package): review every EPUB in ~/Downloads/books (title/author/cover sixel/chapters), bake, one tar | ssh: WGB → `/media/books/<slug>/`, reviewed EPUB (wg.ncx, dropped = class="wgdrop") → `/media/books/.epubs/<Title> by <Author>.epub`; uploaded EPUBs then deleted locally (failed ones stay). Nothing kept on PC. Own CMakeLists, explicit sources. `--usb`: also copy books to the reader over USB (before ssh). `--reuse`: first fetch `.epubs` minus `.sync.json` `finished` into ~/Downloads/books to rebake. Neither by default
+  books/                   `books` (flake package): review every EPUB in ~/Downloads/books (title/author/cover sixel/chapters), bake, one tar | ssh: WGB → `/media/books/<slug>/`, reviewed EPUB (wg.ncx, dropped = class="wgdrop") → `/media/books/.epubs/<Title> by <Author>.epub`; uploaded EPUBs then deleted locally (failed ones stay). Nothing kept on PC. Own CMakeLists, explicit sources. `--usb`: also copy books to the reader over USB (before ssh). `--reuse`: first fetch `.epubs` minus `.sync.json` `finished` into ~/Downloads/books to rebake, unpacked in a fresh dir and only the plain files asked for moved out (`fetched.h`). Neither by default
   tests/                   host checks; run.sh + CMakeLists.txt (pulls in tools/books)
 ```
 
@@ -273,4 +273,5 @@ nix shell nixpkgs#gcc nixpkgs#cmake nixpkgs#gnumake -c tools/tests/run.sh ~/book
 | `stretch_lut_test.cpp` | cover scaler stretch tables |
 | `blit_test.cpp` | `DrawBuffer::blit_1bit` / `blit_1bit_cols` + glyph ink (column-major in portrait) vs per-pixel reference, both rotations, all clipping |
 | `decode_test.cpp` | JPEG decoder: scan range, table ids, sampling factors out of bounds, 30k mutated headers; PNG and zip entry on a deflate stream that never ends |
+| `hostile_book_test.cpp` | `books` input: control characters in titles/labels, sizes a zip only claims, 1M nested tags, 60 KB title, links and directories in a `--reuse` stream |
 | `labels_test.cpp` | `books` keep/drop heuristics (`tidy`, matter/junk, `key`, `slug`); labels raw, no chapter-number parsing |

@@ -60,6 +60,17 @@ std::string decode(std::string_view s) {
   return out;
 }
 
+void add_printable(std::string& out, char c) {
+  const auto u = static_cast<unsigned char>(c);
+  if (u < 0x20 || u == 0x7F)
+    return;
+  // U+0080-009F is C2 80-9F, also when a dropped byte brings the two together.
+  if (u >= 0x80 && u < 0xA0 && !out.empty() && out.back() == '\xC2')
+    out.pop_back();
+  else
+    out += c;
+}
+
 bool is_void(const std::string& n) {
   static const char* const kVoid[] = {"area", "base", "br", "col", "embed", "hr", "img", "input",
                                       "link", "meta", "param", "source", "track", "wbr"};
@@ -116,6 +127,13 @@ std::vector<const Node*> Doc::all() const {
   return out;
 }
 
+std::string printable(std::string_view s) {
+  std::string out;
+  for (char c : s)
+    add_printable(out, c);
+  return out;
+}
+
 std::string normalize_space(std::string_view s) {
   std::string out;
   bool pending = false;
@@ -127,7 +145,7 @@ std::string normalize_space(std::string_view s) {
     if (pending)
       out += ' ';
     pending = false;
-    out += c;
+    add_printable(out, c);
   }
   return out;
 }
@@ -153,6 +171,7 @@ std::unique_ptr<Doc> parse(std::string_view src) {
   auto owned = std::make_unique<Doc>();
   Doc& doc = *owned;
   Node* cur = &doc.root;
+  int depth = 0;
   doc.root.end = src.size();
   size_t i = 0;
   auto add_text = [&](size_t a, size_t b, bool raw) {
@@ -216,11 +235,12 @@ std::unique_ptr<Doc> parse(std::string_view src) {
         m = m->parent;
       if (m == &doc.root)
         continue;  // stray end tag
-      for (Node* n = cur; n != m; n = n->parent)
+      for (Node* n = cur; n != m; n = n->parent, --depth)
         n->end = n->close_at = lt;  // implicitly closed
       m->close_at = lt;
       m->end = i;
       cur = m->parent;
+      --depth;
       continue;
     }
     // Start tag. Find its '>' outside quotes.
@@ -309,7 +329,12 @@ std::unique_ptr<Doc> parse(std::string_view src) {
       i = raw->end;
       continue;
     }
+    if (depth == kMaxDepth) {
+      raw->end = raw->close_at = raw->tag_end;
+      continue;
+    }
     cur = raw;
+    ++depth;
   }
   for (Node* n = cur; n != &doc.root; n = n->parent)
     n->end = n->close_at = src.size();

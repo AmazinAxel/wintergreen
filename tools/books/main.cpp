@@ -28,12 +28,14 @@
 #include <string>
 #include <vector>
 
+#include "fetched.h"
 #include "labels.h"
 #include "review.h"
 #include "wintergreen/content/Book.h"
 #include "wintergreen/content/CoverPaths.h"
 
 namespace fs = std::filesystem;
+using books::printable;
 using books::Review;
 
 namespace {
@@ -249,7 +251,7 @@ void show_cover(const Review& r, const std::string& epub) {
 
 void print_chapters(const Review& r) {
   for (size_t i = 0; i < r.chapters.size(); ++i)
-    std::printf("%3zu %s %s\n", i + 1, r.chapters[i].keep ? "[x]" : "[ ]", r.chapters[i].label.c_str());
+    std::printf("%3zu %s %s\n", i + 1, r.chapters[i].keep ? "[x]" : "[ ]", printable(r.chapters[i].label).c_str());
 }
 
 // "Dune by Frank Herbert.epub". Kept within one ustar name field (100 bytes)
@@ -311,14 +313,14 @@ std::unique_ptr<Review> review(const fs::path& epub, const std::string& reviewed
 
   r.propose_chapters();
   for (const auto& n : r.notes)
-    std::printf("  note: %s\n", n.c_str());
+    std::printf("  note: %s\n", printable(n).c_str());
   for (;;) {
     print_chapters(r);
     const std::string cmd = edit_line("chapters (N or N-M toggles, reset re-proposes, enter done) ", "");
     if (cmd == "reset") {
       r.propose_chapters(/*fresh=*/true);
       for (const auto& n : r.notes)
-        std::printf("  note: %s\n", n.c_str());
+        std::printf("  note: %s\n", printable(n).c_str());
       continue;
     }
     if (cmd.empty())
@@ -364,7 +366,7 @@ bool bake(const Pending& p, const fs::path& out, const fs::path& epubs) {
   if (name.empty()) {
     std::error_code ec;
     fs::remove_all(out / books::slug(r.title), ec);
-    std::printf("  %s, skipped\n", summary.c_str());
+    std::printf("  %s, skipped\n", printable(summary).c_str());
     return false;
   }
   const std::string backup = epub_name(r.title, r.author, epub);
@@ -375,7 +377,7 @@ bool bake(const Pending& p, const fs::path& out, const fs::path& epubs) {
     std::printf("  staging the EPUB failed, skipped\n");
     return false;
   }
-  std::printf("  ok  %s: %s\n      %s\n", name.c_str(), summary.c_str(), backup.c_str());
+  std::printf("  ok  %s: %s\n      %s\n", name.c_str(), summary.c_str(), printable(backup).c_str());
   return true;
 }
 
@@ -619,7 +621,7 @@ std::string run(const std::string& cmd) {
     return out;
   char buf[4096];
   size_t n;
-  while ((n = std::fread(buf, 1, sizeof(buf), p)) > 0)
+  while (out.size() < (16u << 20) && (n = std::fread(buf, 1, sizeof(buf), p)) > 0)
     out.append(buf, n);
   pclose(p);
   return out;
@@ -673,15 +675,23 @@ bool reuse(const fs::path& src) {
   fs::create_directories(src, ec);
   std::printf("fetching %zu unread book(s) from %s\n", want.size(), kHost);
   std::fflush(stdout);
-  // Only *.epub at the top level is taken from the stream, whatever the host sends.
-  const std::string cmd = ssh + "\"cd " + r + "/" + kEpubDir + " && tar -cf - -T -\" < '" + names.string() +
-                          "' | tar -C '" + src.string() +
-                          "' -xf - --no-same-permissions --anchored --wildcards --no-wildcards-match-slash '*.epub'";
-  if (std::system(cmd.c_str()) != 0) {
-    std::fprintf(stderr, "fetch failed\n");
+  // Whatever the host sends, only the plain files asked for leave this directory.
+  std::string fresh = (src / ".fetch.XXXXXX").string();
+  if (!mkdtemp(fresh.data())) {
+    std::perror("mkdtemp");
     return false;
   }
-  return true;
+  const std::string cmd = ssh + "\"cd " + r + "/" + kEpubDir + " && tar -cf - -T -\" < '" + names.string() +
+                          "' | head -c " + std::to_string(books::kMaxFetch) + " | tar -C '" + fresh +
+                          "' -xf - --no-same-permissions --anchored --wildcards --no-wildcards-match-slash '*.epub'";
+  const bool ok = std::system(cmd.c_str()) == 0;
+  const size_t taken = ok ? books::take_epubs(fresh, src, want) : 0;
+  fs::remove_all(fresh, ec);
+  if (!ok)
+    std::fprintf(stderr, "fetch failed\n");
+  else if (taken < want.size())
+    std::fprintf(stderr, "%zu of them did not arrive as plain files, left out\n", want.size() - taken);
+  return ok;
 }
 
 }  // namespace
@@ -735,7 +745,7 @@ int main(int argc, char** argv) {
 
   std::vector<Pending> pending;
   for (const auto& e : sources) {
-    std::printf("\n== %s\n", e.filename().c_str());
+    std::printf("\n== %s\n", printable(e.filename().string()).c_str());
     const std::string reviewed = (g_tmp / ("reviewed" + std::to_string(pending.size()) + ".epub")).string();
     if (auto r = review(e, reviewed))
       pending.push_back({e, std::move(r), reviewed});
@@ -745,7 +755,7 @@ int main(int argc, char** argv) {
     std::printf("\nbaking %zu book(s)\n", pending.size());
   std::vector<fs::path> done;
   for (const auto& p : pending) {
-    std::printf("\n== %s\n", p.epub.filename().c_str());
+    std::printf("\n== %s\n", printable(p.epub.filename().string()).c_str());
     std::fflush(stdout);
     if (bake(p, out, epubs))
       done.push_back(p.epub);
