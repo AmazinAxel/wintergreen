@@ -222,7 +222,10 @@ inline bool safe_dir_(const std::string& s) {
 }
 
 // Safe strings (safe_dir_) out of the array starting at `pos`. Handles \" and \\ escapes only —
-// the server never emits anything else in a book directory name.
+// the server never emits anything else in a book directory name. The reply is
+// untrusted and heap is ~44 KB: at most kMaxDirs names (the server offers the
+// rest again next sync), and a string the reply cuts off is not a name.
+inline constexpr size_t kMaxDirs = 256;
 inline std::vector<std::string> parse_string_array_(const std::string& s, size_t pos) {
   std::vector<std::string> out;
   if (pos == std::string::npos)
@@ -231,15 +234,17 @@ inline std::vector<std::string> parse_string_array_(const std::string& s, size_t
   if (open == std::string::npos)
     return out;
   size_t i = open + 1;
-  while (i < s.size() && s[i] != ']') {
+  while (i < s.size() && s[i] != ']' && out.size() < kMaxDirs) {
     if (s[i] != '"') { ++i; continue; }
     std::string item;
     for (++i; i < s.size() && s[i] != '"'; ++i) {
       if (s[i] == '\\' && i + 1 < s.size())
         ++i;
-      item.push_back(s[i]);
+      if (item.size() < 128)
+        item.push_back(s[i]);
     }
-    ++i;  // closing quote
+    if (i++ >= s.size())  // closing quote
+      break;
     if (safe_dir_(item))
       out.push_back(std::move(item));
   }
@@ -274,8 +279,10 @@ inline void append_escaped_(std::string& out, std::string_view s) {
 inline esp_http_client_handle_t g_http = nullptr;
 inline std::string g_base_url;
 
-// Collect a whole (small) response body. Only used for the POST, whose reply is
-// a few hundred bytes; book downloads stream instead.
+// Collect a (small) response body. Only used for the POST, whose reply is a few
+// hundred bytes; book downloads stream instead. Whatever is sent past kMaxReply
+// is dropped: the names in the part kept are complete, the rest comes next sync.
+inline constexpr size_t kMaxReply = 16384;
 inline bool http_post_(const std::string& body, std::string& out) {
   esp_http_client_set_url(g_http, (g_base_url + "/booksync").c_str());
   esp_http_client_set_method(g_http, HTTP_METHOD_POST);
@@ -289,8 +296,8 @@ inline bool http_post_(const std::string& body, std::string& out) {
          esp_http_client_get_status_code(g_http) == 200;
   if (ok) {
     char buf[512];
-    int r;
-    while ((r = esp_http_client_read(g_http, buf, sizeof(buf))) > 0)
+    int r = 0;
+    while (out.size() < kMaxReply && (r = esp_http_client_read(g_http, buf, sizeof(buf))) > 0)
       out.append(buf, static_cast<size_t>(r));
     ok = r >= 0;
   }

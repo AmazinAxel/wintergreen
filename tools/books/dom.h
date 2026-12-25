@@ -3,7 +3,8 @@
 // Tolerant XML/XHTML tree for the files `books` reads: container.xml, the OPF,
 // NCX, EPUB3 nav and chapter XHTML. Not a validating parser: unknown entities
 // stay literal, a stray end tag closes back to its matching open element (or is
-// ignored), and anything still open at EOF is closed there. Every element keeps
+// ignored), anything still open at EOF is closed there, and elements nested
+// deeper than kMaxDepth stay childless (the walks over the tree recurse). Every element keeps
 // the byte range of its start tag and of the whole element, which is what the
 // OPF rewrite edits by.
 
@@ -13,6 +14,8 @@
 #include <vector>
 
 namespace books {
+
+inline constexpr int kMaxDepth = 512;
 
 struct Node {
   bool is_text = false;
@@ -46,7 +49,11 @@ struct Doc {
 
 std::unique_ptr<Doc> parse(std::string_view src);
 
-// Collapse runs of whitespace to one space and trim.
+// `s` without control characters (C0, DEL, C1): book text and file names are
+// printed on a terminal, which would act on them.
+std::string printable(std::string_view s);
+
+// printable, with runs of whitespace collapsed to one space, trimmed.
 std::string normalize_space(std::string_view s);
 
 std::string xml_escape(std::string_view s);

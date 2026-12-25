@@ -27,7 +27,8 @@ JOBS=$(nproc)
 
 # Longest first: they start first.
 TESTS=(baked_line_test gray_page_test blit_test book_index_test font_test blank_para_test
-       stretch_lut_test json_scan_test lut_test labels_test hold_wait_test decode_test)
+       stretch_lut_test json_scan_test lut_test labels_test hold_wait_test decode_test
+       hostile_book_test)
 
 books=()
 epubs=()

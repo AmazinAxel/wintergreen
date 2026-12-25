@@ -1,5 +1,6 @@
 #include "WgbReader.h"
 
+#include <algorithm>
 #include <cstring>
 
 namespace wintergreen {
@@ -29,7 +30,7 @@ bool WgbReader::open(const char* path) {
   long file_size = -1;
   if (fseek(f_, 0, SEEK_END) == 0)
     file_size = ftell(f_);
-  bool ok = header_.image_count <= 4096 && header_.image_offset >= kWgbFirstParagraph &&
+  bool ok = header_.image_count <= 4096 && header_.chapter_count <= 4096 && header_.image_offset >= kWgbFirstParagraph &&
             header_.meta_offset == header_.image_offset + header_.image_count * 12u &&
             header_.pages_offset >= header_.meta_offset && file_size >= 0;
   if (ok && last_layout < 0) {
@@ -153,8 +154,10 @@ std::string WgbReader::read_string() {
   uint16_t len = wgb_read_u16(len_buf);
   if (len == 0)
     return {};
-  std::string s(len, '\0');
-  if (!read_bytes(s.data(), len))
+  // Kept in RAM on the device: a title or author is short, whatever the file says.
+  const uint16_t keep = std::min<uint16_t>(len, 1024);
+  std::string s(keep, '\0');
+  if (!read_bytes(s.data(), keep) || fseek(f_, len - keep, SEEK_CUR) != 0)
     return {};
   return s;
 }

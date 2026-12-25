@@ -15,6 +15,12 @@ static int check(const BitmapFont& f, const char* name) {
   int glyphs = 0;
   for (int s = 0; s < 4; ++s) {
     const BitmapFont::Styled st = f.styled(static_cast<FontStyle>(s));
+    // Indices come from the book file: past the table there is no glyph.
+    const int none = st.glyph_data_at(-1).advance_width;
+    for (int idx = 0x1000; idx <= 0xFFFF; ++idx) {
+      const GlyphData g = st.glyph_data_at(idx);
+      assert(!g.bits && !g.cols && g.advance_width == none);
+    }
     for (int idx = 0; idx < f.num_glyphs(); ++idx) {
       const GlyphData g = st.glyph_data_at(idx);
       if (!g.bits)

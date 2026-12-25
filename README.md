@@ -10,7 +10,7 @@ Paste and fill the following settings into the `WintergreenConfig.h` file in you
 #pragma once
 
 #include <cstdint>
-#define WG_BLUETOOTH_PAGE_TURNER "7B:70:25:80:D8:27" // you need a mac address like this one!
+#define WG_BLUETOOTH_PAGE_TURNER "AA:BB:CC:DD:EE:FF" // the mac address of your clicker
 #define WG_WIFI_SYNC // comment this out to build without wifi sync
 
 namespace wintergreen::config {

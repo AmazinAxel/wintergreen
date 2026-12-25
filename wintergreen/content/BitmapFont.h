@@ -284,7 +284,7 @@ class BitmapFont : public IFont {
   }
 
   GlyphData glyph_at_(const StyleData& sd, int idx) const {
-    if (idx < 0)
+    if (idx < 0 || idx >= sd.num_glyphs)  // baked pages carry indices as they were written
       return {nullptr, 0, 0, header_ ? header_->default_advance : static_cast<uint8_t>(0), 0, 0, nullptr};
     const WgfGlyph& g = sd.glyphs[idx];
     const uint8_t* bits = nullptr;

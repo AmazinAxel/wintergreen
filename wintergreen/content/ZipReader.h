@@ -85,6 +85,9 @@ class ZipReader {
     return find(name.c_str());
   }
 
+  // extract() holds the whole entry in memory (stylesheets): larger ones are refused.
+  static constexpr uint32_t kMaxExtract = 32u << 20;
+
   // Extract an entry into a pre-allocated vector (resized to uncompressed_size).
   ZipError extract(IZipFile& file, const ZipEntry& entry, std::vector<uint8_t>& out) const;
 

@@ -24,7 +24,10 @@ inline bool safe_dir_(const std::string& s) {
 }
 
 // Safe strings (safe_dir_) out of the array starting at `pos`. Handles \" and \\ escapes only —
-// the server never emits anything else in a book directory name.
+// the server never emits anything else in a book directory name. The reply is
+// untrusted and heap is ~44 KB: at most kMaxDirs names (the server offers the
+// rest again next sync), and a string the reply cuts off is not a name.
+inline constexpr size_t kMaxDirs = 256;
 inline std::vector<std::string> parse_string_array_(const std::string& s, size_t pos) {
   std::vector<std::string> out;
   if (pos == std::string::npos)
@@ -33,15 +36,17 @@ inline std::vector<std::string> parse_string_array_(const std::string& s, size_t
   if (open == std::string::npos)
     return out;
   size_t i = open + 1;
-  while (i < s.size() && s[i] != ']') {
+  while (i < s.size() && s[i] != ']' && out.size() < kMaxDirs) {
     if (s[i] != '"') { ++i; continue; }
     std::string item;
     for (++i; i < s.size() && s[i] != '"'; ++i) {
       if (s[i] == '\\' && i + 1 < s.size())
         ++i;
-      item.push_back(s[i]);
+      if (item.size() < 128)
+        item.push_back(s[i]);
     }
-    ++i;  // closing quote
+    if (i++ >= s.size())  // closing quote
+      break;
     if (safe_dir_(item))
       out.push_back(std::move(item));
   }
