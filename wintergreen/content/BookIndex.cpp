@@ -17,7 +17,7 @@ namespace wintergreen {
 
 bool ci_less(std::string_view a, std::string_view b) {
   size_t min_len = std::min(a.size(), b.size());
-  int cmp = strncasecmp(a.data(), b.data(), min_len);
+  int cmp = min_len ? strncasecmp(a.data(), b.data(), min_len) : 0;  // (an empty view may hold no pointer)
   if (cmp != 0) return cmp < 0;
   return a.size() < b.size();
 }
@@ -217,7 +217,7 @@ bool BookIndex::load(const std::string& index_file) {
     StringRef refs[3];
     for (int k = 0; k < 3 && ok; ++k) {
       const size_t len = r[2 * k] | (r[2 * k + 1] << 8);
-      ok = len < sizeof(s) && std::fread(s, 1, len, f) == len;
+      ok = len <= sizeof(s) && std::fread(s, 1, len, f) == len;
       if (ok)
         refs[k] = pool_.add(std::string_view(s, len));
     }
