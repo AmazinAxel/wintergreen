@@ -7,7 +7,7 @@
 // scanning" section (find_key_, safe_dir_, parse_string_array_, append_escaped_) is
 // extracted by line range. Re-extract if it moves:
 //
-//   sed -n '199,270p' platforms/esp32/wifi_sync.h > tools/tests/frag.inc
+//   sed -n '199,275p' platforms/esp32/wifi_sync.h > tools/tests/frag.inc
 //
 // Run:
 //   nix-shell -p gcc --run \
@@ -55,9 +55,16 @@ int main() {
   // Truncated input must terminate rather than run off the end.
   for (size_t n = 0; n < r.size(); ++n) {
     const std::string cut = r.substr(0, n);
-    parse_string_array_(cut, find_key_(cut, "get"));
-    parse_string_array_(cut, find_key_(cut, "delete"));
+    for (const auto& name : parse_string_array_(cut, find_key_(cut, "get")))
+      assert(name == "Snow Crash" || name == "The Hobbit");  // never half a name
+    for (const auto& name : parse_string_array_(cut, find_key_(cut, "delete")))
+      assert(name == "Dune");
   }
+  // As many names as a full reply holds: the rest waits for the next sync.
+  std::string many = "{\"get\":[";
+  for (int i = 0; i < 5000; ++i)
+    many += "\"a\",";
+  assert(parse_string_array_(many, find_key_(many, "get")).size() == kMaxDirs);
   // append_escaped_: every output is a valid JSON string literal that decodes
   // back to the input. A raw control character (a tab or newline in a book
   // title) used to pass through and make the whole request invalid JSON.

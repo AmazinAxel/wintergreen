@@ -35,7 +35,8 @@ responder (Avahi on the Pi) answers it directly. Not yet confirmed on hardware.
 **The LAN can read and answer it.** Plain HTTP: whoever is on the same network sees the
 token during a sync, and can pose as the server by answering the mDNS query (or ARP). So
 nothing in a reply is trusted as a path: a folder name that is not one plain component
-(`safe_dir_`, the server's `safeName` rule) is dropped. A literal IP in `syncServer`, with a
+(`safe_dir_`, the server's `safeName` rule) is dropped. Nor for size: a reply past
+`kMaxReply` or `kMaxDirs` names is cut and the rest waits for the next sync. A literal IP in `syncServer`, with a
 DHCP reservation, leaves no name to spoof. What a forged sync can still do: feed the reader a
 WGB, whose baked pages are drawn unchecked. TLS would close it at ~1-2 s per sync and ~40 KB
 of RAM the radio needs; not done. Give the reader its own `BOOKSYNC_TOKEN`, used nowhere else.
