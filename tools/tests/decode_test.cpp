@@ -77,9 +77,12 @@ static Bytes jpeg(const Header& h, uint8_t fill) {
 // One non-final dynamic block, every literal/length code absent, then padding.
 static const Bytes kEndless = {0x04, 0x00, 0x80, 0xC0, 0x5F, 0x1B, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
 
-static Bytes endless_png(uint8_t interlace) {
-  Bytes p = {0x89, 'P', 'N', 'G', 13, 10, 26, 10, 0, 0, 0, 13, 'I', 'H', 'D', 'R',
-             0,    0,   0,   8,   0,  0,  0,  8,  8, 0, 0, 0,  interlace, 0, 0, 0, 0};
+static Bytes endless_png(uint8_t interlace, uint32_t w = 8, uint32_t h = 8, uint8_t depth = 8, uint8_t color = 0) {
+  Bytes p = {0x89, 'P', 'N', 'G', 13, 10, 26, 10, 0, 0, 0, 13, 'I', 'H', 'D', 'R'};
+  for (const uint32_t v : {w, h})
+    for (int shift = 24; shift >= 0; shift -= 8)
+      p.push_back(static_cast<uint8_t>(v >> shift));
+  p.insert(p.end(), {depth, color, 0, 0, interlace, 0, 0, 0, 0});
   const Bytes idat = {0, 0, 0, static_cast<uint8_t>(kEndless.size() + 2), 'I', 'D', 'A', 'T', 0x78, 0x01};
   p.insert(p.end(), idat.begin(), idat.end());
   p.insert(p.end(), kEndless.begin(), kEndless.end());
@@ -110,9 +113,29 @@ static void endless_streams() {
   assert(total == e.uncompressed_size);
 }
 
+// 2^26 pixels in one 16 bit RGBA line are within the pixel limit, but the line's
+// length in bits wraps a 32 bit size_t to nothing: the row buffer was one byte.
+static void long_sides() {
+  auto png = [](uint8_t interlace, uint32_t w, uint32_t h) {
+    const Bytes b = endless_png(interlace, w, h, 16, 6);
+    MemZip zip(b);
+    ZipEntry e;
+    e.compressed_size = e.uncompressed_size = static_cast<uint32_t>(b.size());
+    DecodedImage img;
+    return decode_png_from_entry(zip, e, 8, 8, img);
+  };
+  for (uint8_t interlace : {0, 1}) {
+    assert(png(interlace, 1u << 26, 1) == ImageError::TooLarge);
+    assert(png(interlace, 1, 1u << 26) == ImageError::TooLarge);
+    assert(png(interlace, 0x10000, 1) == ImageError::TooLarge);
+    assert(png(interlace, 0xFFFF, 1) == ImageError::Ok);
+  }
+}
+
 int main() {
   alarm(60);  // a decoder that never returns
   endless_streams();
+  long_sides();
 
   constexpr uint8_t kEob = 0x55;  // 0 10 ...: DC 0, end of block
   constexpr uint8_t kRun = 0x00;  // a coefficient at every index, up to Se
