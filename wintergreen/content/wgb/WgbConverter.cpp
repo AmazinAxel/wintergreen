@@ -201,7 +201,7 @@ bool convert_epub_to_wgb_streaming(Book& book, const char* output_path, const st
 
   // On ESP32, caller always passes pre-allocated buffers. On desktop (tests etc.)
   // allocate here so the leaf parse_chapter_streaming never has to.
-  static constexpr size_t kWorkBufSize = ZipEntryInput::kDecompSize + ZipEntryInput::kDictSize + 2048;
+  static constexpr size_t kWorkBufSize = ZipEntryInput::kWorkBufSize;
   static constexpr size_t kXmlBufSize = 16384;
   std::unique_ptr<uint8_t[]> owned_work;
   std::unique_ptr<uint8_t[]> owned_xml;

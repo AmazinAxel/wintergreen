@@ -29,7 +29,8 @@ static void put(const fs::path& p, const std::string& s) {
   std::ofstream(p, std::ios::binary) << s;
 }
 
-static std::string epub(const std::string& title, const std::string& author, const std::string& body) {
+static std::string epub(const std::string& title, const std::string& author, const std::string& body,
+                        const std::string& in_container = "") {
   const std::string p = (g_dir / "t.epub").string();
   fs::remove(p);
   mz_zip_archive w{};
@@ -37,7 +38,7 @@ static std::string epub(const std::string& title, const std::string& author, con
   auto add = [&](const char* n, const std::string& s) {
     assert(mz_zip_writer_add_mem(&w, n, s.data(), s.size(), MZ_DEFAULT_LEVEL));
   };
-  add("META-INF/container.xml", "<container><rootfiles><rootfile full-path=\"c.opf\"/></rootfiles></container>");
+  add("META-INF/container.xml", "<container>" + in_container + "<rootfiles><rootfile full-path=\"c.opf\"/></rootfiles></container>");
   add("c.opf", "<package><metadata><dc:title>" + title + "</dc:title><dc:creator>" + author +
                    "</dc:creator></metadata><manifest><item id=\"a\" href=\"a.xhtml\" "
                    "media-type=\"application/xhtml+xml\"/></manifest><spine><itemref idref=\"a\"/></spine></package>");
@@ -98,6 +99,19 @@ static void claimed_sizes() {
   Review r;
   assert(r.open(epub("t", "a", "<h1>x</h1>" + std::string(64u << 20, ' '))).empty());
   r.propose_chapters();
+}
+
+static void long_container() {
+  // More compressed container.xml than Book::open's buffer held: written past its end.
+  std::string noise;
+  unsigned x = 1;
+  for (int n = 0; n < 8000; ++n) {
+    if (n % 50 == 0)
+      noise += "</a><a>";
+    noise += static_cast<char>('a' + ((x = x * 1103515245u + 12345u) >> 16) % 26);
+  }
+  Review r;
+  assert(r.open(epub("t", "a", "<p>x</p>", "<a>" + noise + "</a>")).empty() && r.title == "t");
 }
 
 static void deep_markup() {
@@ -168,6 +182,7 @@ int main() {
   g_dir = tmpl;
   control_characters();
   claimed_sizes();
+  long_container();
   deep_markup();
   long_title();
   reuse_stream();

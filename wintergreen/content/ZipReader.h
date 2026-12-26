@@ -138,6 +138,9 @@ class ZipEntryInput : public IXmlInput {
   static constexpr size_t kDictSize = 32768;
   // Work buffer layout: [decompressor | dict(32KB) | input_buf(remaining)]
   static constexpr size_t kMinWorkBufSize = kDecompSize + kDictSize + 256;
+  // The size of every work_buf passed around without one (Book, Epub, WgbConverter). One constant: Book::open once
+  // allocated 1 KB less than Epub::open read into, and a book's container.xml was written past the end.
+  static constexpr size_t kWorkBufSize = kDecompSize + kDictSize + 2048;
 
   ZipEntryInput() = default;
   ~ZipEntryInput() override;
