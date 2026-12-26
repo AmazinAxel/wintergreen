@@ -134,6 +134,17 @@ int main() {
         assert(e.last_open_order != 0 && "first open must not stay at never-opened");
   }
 
+  // The longest title a book can give (WgbReader keeps 1024 bytes) comes back: a refused one threw the whole index away.
+  {
+    auto& ix = BookIndex::instance();
+    write_idx("/tmp/i5", 1);
+    assert(ix.load("/tmp/i5"));
+    const std::string title(1024, 't');
+    assert(ix.add_entry("/sdcard/long/book.wgb", title, "", 7));
+    assert(ix.save("/tmp/i5") && ix.load("/tmp/i5"));
+    assert(ix.entries().size() == 2 && ix.entries()[1].title.view(ix.pool()) == title);
+  }
+
   // Thumbnail pack: built on add/remove saves only, slots in entry order, old
   // slots copied, a re-added book re-read from its own file.
   {
