@@ -50,6 +50,9 @@ static constexpr uint8_t kFilterPaeth = 4;
 // The real memory cost is scanline buffers (proportional to width only).
 // Keep this high enough for common ebook covers.
 static constexpr uint32_t kMaxPixels = 8192u * 8192u;
+// The longest side, JPEG's own limit. Row sizes and the 16.16 steps are computed
+// from it in 32 bits, which a one pixel high, 2^26 wide image would wrap.
+static constexpr uint32_t kMaxSide = 0xFFFF;
 static constexpr size_t kIDAT_BufSize = 4096;
 static constexpr size_t kLZDictSize = 32768;  // must equal TINFL_LZ_DICT_SIZE
 
@@ -403,7 +406,7 @@ ImageError decode_png_from_entry(IZipFile& file, const ZipEntry& entry, uint16_t
     return ImageError::InvalidData;
   if (interlace != 0 && interlace != 1)
     return ImageError::UnsupportedFormat;
-  if (uint64_t(hdr.src_width) * hdr.src_height > kMaxPixels)
+  if (hdr.src_width > kMaxSide || hdr.src_height > kMaxSide || uint64_t(hdr.src_width) * hdr.src_height > kMaxPixels)
     return ImageError::TooLarge;
 
   // Validate colour type + bit depth combination
