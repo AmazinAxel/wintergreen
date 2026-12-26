@@ -580,14 +580,28 @@ inline bool run_sync_(const std::string& req, std::vector<std::string>& del, boo
   del = parse_string_array_(resp, find_key_(resp, "delete"));
 
   // 1. Download new books.
+  //
+  // **Only books this device lacks.** The reply may be forged (docs/sync.md
+  // "The LAN can read and answer it"). The server never offers a name from
+  // have[], so one in get[] is refused: taking it would overwrite that book.
   for (const std::string& dir : get) {
+    if (index.holds_folder(dir))
+      continue;
     const std::string book_dir = std::string(books_dir) + "/" + dir;
-    panel_idle_();
-    ::mkdir(book_dir.c_str(), 0777);
-
     const std::string wgb = book_dir + "/book.wgb";
     const std::string url_dir = url_escape_(dir);
-    if (!http_get_file_("/booksync/" + url_dir + "/book.wgb", wgb)) {
+    std::string title, author;
+
+    // On the card but not in the index (a sync cut off before its save, a lost
+    // index): a copy that opens is kept and only indexed, never replaced.
+    panel_idle_();
+    const bool on_card = wintergreen::read_book_meta(wgb, title, author);
+    if (!on_card) {
+      panel_idle_();
+      ::mkdir(book_dir.c_str(), 0777);
+    }
+
+    if (!on_card && !http_get_file_("/booksync/" + url_dir + "/book.wgb", wgb)) {
       // Leave the rest of the sync running; retried next time. The folder made
       // above goes again if nothing is in it (rmdir refuses a non-empty one,
       // so a book already there is untouched).
@@ -600,7 +614,8 @@ inline bool run_sync_(const std::string& req, std::vector<std::string>& del, boo
     // and a missing one draws a placeholder. cover.bin is no longer made; the
     // removal lists below still name it, so older books clean up fully.
     for (const char* cover : {"cover_list.bin", "cover_home.bin", "cover_sleep.bin"})
-      http_get_file_("/booksync/" + url_dir + "/" + cover, book_dir + "/" + cover);
+      if (struct stat st; !on_card || ::stat((book_dir + "/" + cover).c_str(), &st) != 0)
+        http_get_file_("/booksync/" + url_dir + "/" + cover, book_dir + "/" + cover);
 
     // Index it in memory only. index_file() would save the whole ~30 KB index
     // per book; one save at the end covers every mutation.
@@ -612,9 +627,8 @@ inline bool run_sync_(const std::string& req, std::vector<std::string>& del, boo
     // the library looking perfectly normal and simply failed to open. Deleting
     // it here means the next sync re-offers it, since the device stops claiming
     // to have it.
-    std::string title, author;
     panel_idle_();
-    if (!wintergreen::read_book_meta(wgb, title, author)) {
+    if (!on_card && !wintergreen::read_book_meta(wgb, title, author)) {
       for (const char* f : {"book.wgb", "cover.bin", "cover_list.bin", "cover_home.bin", "cover_sleep.bin"}) {
         panel_idle_();
         std::remove((book_dir + "/" + f).c_str());
@@ -640,9 +654,13 @@ inline void finish_sync_(const std::vector<std::string>& del, bool index_changed
   const char* books_dir = wintergreen::kCardRoot;
   auto& index = BookIndex::instance();
 
-  // Remove what the server confirmed it has recorded.
+  // Remove what the server confirmed it has recorded. Only a book read to the
+  // end, which is all done[] ever named: the reply may be forged, and it must
+  // not be able to delete anything else.
   for (const std::string& dir : del) {
     const std::string book_dir = std::string(books_dir) + "/" + dir;
+    if (!index.is_finished(book_dir + "/book.wgb"))
+      continue;
     for (const char* f : {"book.wgb", "book.pos", "cover.bin", "cover_list.bin", "cover_home.bin", "cover_sleep.bin"}) {
       panel_idle_();
       std::remove((book_dir + "/" + f).c_str());
