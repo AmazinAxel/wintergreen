@@ -275,7 +275,7 @@ bool BookIndex::save(const std::string& index_file) const {
   for (const auto& entry : entries_)
     for (const StringRef& ref : {entry.path, entry.title, entry.author}) {
       const std::string_view v = ref.view(pool_);
-      ok = ok && std::fwrite(v.data(), 1, v.size(), f) == v.size();
+      ok = ok && (v.empty() || std::fwrite(v.data(), 1, v.size(), f) == v.size());
     }
   if (!ok) {
     std::fclose(f);

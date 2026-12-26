@@ -341,7 +341,7 @@ EpubError Epub::parse_opf(IZipFile& file, const std::string& opf_path, uint8_t* 
   if (!entry)
     return EpubError::ContentOpfMissing;
 
-  static constexpr size_t kWorkBufSize = ZipEntryInput::kDecompSize + ZipEntryInput::kDictSize + 1024;
+  static constexpr size_t kWorkBufSize = ZipEntryInput::kWorkBufSize;
   static constexpr size_t kXmlBufSize = 4096;
   ZipEntryInput zip_input;
   if (zip_input.open(file, *entry, work_buf, kWorkBufSize) != ZipError::Ok)
@@ -501,7 +501,7 @@ EpubError Epub::open(IZipFile& file, uint8_t* work_buf, uint8_t* xml_buf) {
   close();  // release previous data
   // Pass work_buf for the central-directory bulk read to avoid a heap
   // allocation that may fail on fragmented ESP32 heap (cd_buf ≤ 48 KB fits).
-  static constexpr size_t kWorkBufSize = ZipEntryInput::kDecompSize + ZipEntryInput::kDictSize + 2048;
+  static constexpr size_t kWorkBufSize = ZipEntryInput::kWorkBufSize;
   if (zip_.open(file) != ZipError::Ok)
     return EpubError::ZipError;
 
@@ -1812,7 +1812,7 @@ EpubError Epub::parse_chapter_streaming(IZipFile& file, size_t index, ParagraphS
     base_dir = entry.name.substr(0, slash + 1);
   }
 
-  static constexpr size_t kWorkBufSize = ZipEntryInput::kDecompSize + ZipEntryInput::kDictSize + 2048;
+  static constexpr size_t kWorkBufSize = ZipEntryInput::kWorkBufSize;
   static constexpr size_t kXmlBufSize = 16384;
 
   uint8_t* work_ptr = work_buf;

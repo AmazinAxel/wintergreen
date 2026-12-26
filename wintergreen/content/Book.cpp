@@ -20,7 +20,7 @@ EpubError Book::open(const char* path, uint8_t* work_buf, uint8_t* xml_buf) {
   // Two separate allocations so heap fragmentation can't block us: the
   // 45KB work buf and 4KB xml buf fit individually even when no single
   // 49KB block is free.
-  static constexpr size_t kWorkBufSize = ZipEntryInput::kDecompSize + ZipEntryInput::kDictSize + 1024;
+  static constexpr size_t kWorkBufSize = ZipEntryInput::kWorkBufSize;
   static constexpr size_t kXmlBufSize = 4096;
   std::unique_ptr<uint8_t[]> owned_work;
   std::unique_ptr<uint8_t[]> owned_xml;
