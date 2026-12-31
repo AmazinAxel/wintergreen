@@ -98,6 +98,28 @@ bool BookIndex::add_entry(std::string_view path, std::string_view title, std::st
   return true;
 }
 
+bool BookIndex::holds_folder(std::string_view name) const {
+  auto trim = [](std::string_view s) {
+    while (!s.empty() && (s.back() == '.' || s.back() == ' '))
+      s.remove_suffix(1);
+    return s;
+  };
+  name = trim(name);
+  for (const auto& e : entries_) {
+    const std::string dir = book_folder_name(std::string(e.path.view(pool_)));
+    const std::string_view held = trim(dir);
+    if (held.size() == name.size() && !ci_less(held, name) && !ci_less(name, held))
+      return true;
+  }
+  return false;
+}
+
+bool BookIndex::is_finished(std::string_view path) const {
+  return std::any_of(entries_.begin(), entries_.end(), [&](const BookIndexEntry& e) {
+    return e.progress_pct >= 100 && e.path.view(pool_) == path;
+  });
+}
+
 std::string thumb_pack_path(const std::string& index_file) {
   const size_t slash = index_file.find_last_of('/');
   return (slash == std::string::npos ? std::string() : index_file.substr(0, slash + 1)) + ".wintergreen-thumbs";

@@ -92,6 +92,13 @@ class BookIndex {
   // and back.
   void bump_generation() { ++generation_; }
 
+  // What a sync reply may touch (wifi_sync.h; the reply is untrusted).
+  // A book in a folder of this name is indexed. As the card compares names:
+  // ignoring case, and trailing dots and spaces.
+  bool holds_folder(std::string_view name) const;
+  // The indexed book at exactly this path was read to the end.
+  bool is_finished(std::string_view path) const;
+
   // Returns false (no-op) if MAX_BOOKS has been reached.
   bool add_entry(std::string_view path, std::string_view title, std::string_view author,
                  uint32_t last_open_order = 0);

@@ -88,6 +88,24 @@ int main() {
     }
   }
 
+  // What a sync reply may touch: nothing held is downloaded over, only a
+  // finished book is deleted.
+  {
+    write_idx("/tmp/i1", 101);  // book i is at i %
+    auto& ix = BookIndex::instance();
+    assert(ix.load("/tmp/i1"));
+    for (const char* held : {"book 7", "BOOK 7", "Book 7", "book 7.", "book 7 . ", "book 100"})
+      assert(ix.holds_folder(held));
+    for (const char* absent : {"book 101", "book", "book 7x", " book 7", "", ".", "sdcard"})
+      assert(!ix.holds_folder(absent));
+    assert(ix.is_finished("/sdcard/book 100/book.wgb"));
+    for (const char* no : {"/sdcard/book 99/book.wgb", "/sdcard/book 0/book.wgb", "/sdcard/book 101/book.wgb",
+                           "/sdcard/BOOK 100/book.wgb", "/sdcard/book 100", ""})
+      assert(!ix.is_finished(no));
+    ix.remove_entry("/sdcard/book 100/book.wgb");
+    assert(!ix.is_finished("/sdcard/book 100/book.wgb") && !ix.holds_folder("book 100"));
+  }
+
   // Missing file must still report failure, not a stale index.
   assert(!BookIndex::instance().load("/tmp/does-not-exist"));
 

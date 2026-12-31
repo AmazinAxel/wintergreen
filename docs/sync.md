@@ -37,8 +37,12 @@ token during a sync, and can pose as the server by answering the mDNS query (or 
 nothing in a reply is trusted as a path: a folder name that is not one plain component
 (`safe_dir_`, the server's `safeName` rule) is dropped. Nor for size: a reply past
 `kMaxReply` or `kMaxDirs` names is cut and the rest waits for the next sync. A literal IP in `syncServer`, with a
-DHCP reservation, leaves no name to spoof. What a forged sync can still do: feed the reader a
-WGB, whose baked pages are drawn unchecked. TLS would close it at ~1-2 s per sync and ~40 KB
+DHCP reservation, leaves no name to spoof. Nor for what it may touch: `get[]` is
+taken only for a book the reader lacks (`BookIndex::holds_folder`; a copy on the card that
+opens but is not indexed is indexed, not downloaded again) and `delete[]` only for one read to
+the end (`BookIndex::is_finished`), so no reply can replace a book or remove one still being
+read. The real server never asks for either. What a forged sync can still do: add books, whose
+baked pages are drawn unchecked, and remove finished ones (the EPUB backup stays on the server). TLS would close it at ~1-2 s per sync and ~40 KB
 of RAM the radio needs; not done. Give the reader its own `BOOKSYNC_TOKEN`, used nowhere else.
 
 Resolution is: literal IP in config → IP cached in NVS (stored with the name it came from,
