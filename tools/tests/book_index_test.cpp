@@ -3,12 +3,22 @@
 #include <algorithm>
 #include <cassert>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <string>
 #include <vector>
 
 #include "content/CoverPaths.h"
 using namespace wintergreen;
+
+static size_t biggest_new = 0;
+void* operator new(size_t n) {
+  biggest_new = std::max(biggest_new, n);
+  if (void* p = malloc(n)) return p;
+  abort();
+}
+void operator delete(void* p) noexcept { free(p); }
+void operator delete(void* p, size_t) noexcept { free(p); }
 
 // The binary index, written by hand (not by save()) so the format itself is
 // what is tested: [u16 count][count × {u16 lens[3], u32 order, u8 pct}][strings].
@@ -55,6 +65,15 @@ int main() {
   // Over MAX_BOOKS is not a file save() writes: rejected whole.
   write_idx("/tmp/i1", 300);
   assert(!BookIndex::instance().load("/tmp/i1"));
+  // A damaged count allocates nothing (the device has no exceptions: 720 KB would abort it at every boot).
+  {
+    FILE* f = fopen("/tmp/i1", "wb");
+    fwrite("\xff\xff", 1, 2, f);
+    fclose(f);
+    biggest_new = 0;
+    assert(!BookIndex::instance().load("/tmp/i1"));
+    assert(biggest_new < 4096);
+  }
   // A text index from older firmware, or a truncated file: rejected, not misread.
   {
     FILE* f = fopen("/tmp/i1", "wb");
@@ -104,6 +123,15 @@ int main() {
       assert(!ix.is_finished(no));
     ix.remove_entry("/sdcard/book 100/book.wgb");
     assert(!ix.is_finished("/sdcard/book 100/book.wgb") && !ix.holds_folder("book 100"));
+  }
+
+  // Power lost inside save(), after the remove(): the finished .tmp is read.
+  {
+    write_idx("/tmp/i6.tmp", 3);
+    remove("/tmp/i6");
+    assert(BookIndex::instance().load("/tmp/i6") && BookIndex::instance().entries().size() == 3);
+    remove("/tmp/i6.tmp");
+    assert(!BookIndex::instance().load("/tmp/i6"));
   }
 
   // Missing file must still report failure, not a stale index.
