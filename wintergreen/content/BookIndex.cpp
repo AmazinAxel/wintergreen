@@ -195,6 +195,8 @@ void BookIndex::save_thumbs_(const std::string& index_file) const {
 
 bool BookIndex::load(const std::string& index_file) {
   FILE* f = std::fopen(index_file.c_str(), "rb");
+  if (!f)  // power lost between save()'s remove() and rename(): the .tmp is complete
+    f = std::fopen((index_file + ".tmp").c_str(), "rb");
   if (!f)
     return false;
 
@@ -220,9 +222,10 @@ bool BookIndex::load(const std::string& index_file) {
     return false;
   }
   const size_t count = hdr[0] | (hdr[1] << 8);
-  std::vector<uint8_t> recs(count * kIndexRecordBytes);
+  bool ok = count <= MAX_BOOKS;  // before the table's buffer: 720 KB for a damaged count aborts, at every boot
+  std::vector<uint8_t> recs(ok ? count * kIndexRecordBytes : 0);
   size_t total = 2 + recs.size();
-  bool ok = count <= MAX_BOOKS && std::fread(recs.data(), 1, recs.size(), f) == recs.size();
+  ok = ok && std::fread(recs.data(), 1, recs.size(), f) == recs.size();
   for (size_t i = 0; ok && i < count; ++i) {
     const uint8_t* r = recs.data() + i * kIndexRecordBytes;
     total += static_cast<size_t>(r[0] | (r[1] << 8)) + (r[2] | (r[3] << 8)) + (r[4] | (r[5] << 8));

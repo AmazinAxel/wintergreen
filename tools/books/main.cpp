@@ -665,6 +665,7 @@ bool reuse(const fs::path& src) {
   }
 
   // Names go through stdin (tar -T -), never the command line: titles hold quotes.
+  // Verbatim: one that starts with - would be an option.
   const fs::path names = g_tmp / "reuse.txt";
   {
     std::ofstream f(names);
@@ -681,7 +682,7 @@ bool reuse(const fs::path& src) {
     std::perror("mkdtemp");
     return false;
   }
-  const std::string cmd = ssh + "\"cd " + r + "/" + kEpubDir + " && tar -cf - -T -\" < '" + names.string() +
+  const std::string cmd = ssh + "\"cd " + r + "/" + kEpubDir + " && tar -cf - --verbatim-files-from -T -\" < '" + names.string() +
                           "' | head -c " + std::to_string(books::kMaxFetch) + " | tar -C '" + fresh +
                           "' -xf - --no-same-permissions --anchored --wildcards --no-wildcards-match-slash '*.epub'";
   const bool ok = std::system(cmd.c_str()) == 0;
